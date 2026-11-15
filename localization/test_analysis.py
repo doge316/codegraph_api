@@ -226,7 +226,7 @@ class _TestSyntax:
             if not container or symbol.owner is not None and symbol.owner.kind == 'function':
                 continue
             matches = [s for s in self.symbols if s.kind == 'type' and s.file == container['filePath'] and
-                       s.name == container['name'] and s.location.start_line <= container['startLine'] <= s.ast.start_point.row + 1]
+                       s.name == container['name'] and s.location.start_line <= container['startLine'] <= self._location(s.file, s.ast).start_line]
             if len(matches) == 1:
                 symbol.owner = matches[0]
         self.tests = [s for s in self.symbols if self._is_test(s)]
@@ -242,7 +242,7 @@ class _TestSyntax:
                 self.diagnostics.append(diagnostic('PARSE_ERROR', '公测语法树存在错误：' + file))
         for test in self.tests:
             test.case_id = (test.file, test.native['name'] if test.native else test.name,
-                            test.native['startLine'] if test.native else test.ast.start_point.row + 1)
+                            test.native['startLine'] if test.native else self._location(test.file, test.ast).start_line)
             if test.file in syntax_errors:
                 self.review.add(test.case_id)
         self.known_types = {s.name for s in self.symbols if s.kind == 'type'}
@@ -256,7 +256,7 @@ class _TestSyntax:
         masked = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'', blank, source)
         expected = {(m.group(1), masked[:m.start()].count('\n') + 1) for m in re.finditer(
             r'\b(TEST(?:_F|_P)?)\s*\(\s*[A-Za-z_]\w*\s*,\s*[A-Za-z_]\w*\s*\)\s*\{', masked)}
-        actual = {(s.name, s.ast.start_point.row + 1) for s in tests}
+        actual = {(s.name, self._location(file, s.ast).start_line) for s in tests}
         if not expected or actual != expected:
             return False
         for test in tests:
@@ -266,6 +266,7 @@ class _TestSyntax:
         return True
 
     def _location(self, file, node=None, *, start=None, end=None):
+        # 字节位置计算行号，避免tree-sitter 0.26.0 Point.row的引用计数缺陷。
         source = self.sources[file]
         encoded = self.encoded[file]
         start = node.start_byte if start is None else start
@@ -292,7 +293,7 @@ class _TestSyntax:
                             previous = previous.prev_named_sibling
                     loc = self._location(file, start=start, end=span.end_byte)
                     native = [n for (f, base, line), n in self.native.items() if f == file and base == name and
-                              loc.start_line <= line <= node.start_point.row + 1]
+                              loc.start_line <= line <= self._location(file, node).start_line]
                     tags = self.sources[file].raw[loc.start_byte:self._location(file, node).start_byte].decode(self.sources[file].codec)
                     tags += '\n' + '\n'.join(_text(n) for n in node.named_children if n.type in {'modifiers', 'attribute_list'})
                     symbol = SimpleNamespace(file=file, ast=node, owner=owner, kind='type' if is_type else 'function',
@@ -929,6 +930,14 @@ def _declared_and_used(language, text, node, kind):
                 uses -= local
     elif kind == 'import':
         names.update(uses)
+    elif language == 'rust' and node.type == 'impl_item':
+        implemented = _field(node, 'type')
+        if implemented is not None and implemented.type == 'generic_type':
+            implemented = _field(implemented, 'type')
+        implemented = _field(implemented, 'name') or implemented
+        if implemented is not None:
+            # impl随被使用的类型保留，trait对象调用也需要对应实现。
+            names.add(_text(implemented))
     else:
         named = _field(node, 'name')
         if named is not None:
@@ -954,12 +963,41 @@ def _link(source, target, relation, trigger, confirmed):
 
 def _unit_evidence(units, syntax):
     result = []
+    by_key = {unit_identity(unit): unit for unit in units}
+    namespaces = {
+        (file, node.start_byte): _text(_field(node, 'name')) if _field(node, 'name') is not None else ''
+        for file, tree in syntax.files.items() for node in _walk(tree.root_node)
+        if syntax.language == 'cpp' and node.type == 'namespace_definition'
+    }
+    scope_keys = {}
+    for unit in units:
+        key = unit_identity(unit)
+        namespace = namespaces.get((unit['filePath'], unit['startByte']))
+        parent_scope = scope_keys[unit_identity(unit['parent'])] if unit['parent'] is not None else None
+        # 同一命名空间可在文件中多次打开，其成员仍属于同一词法作用域。
+        scope_keys[key] = ('namespace', unit['filePath'], parent_scope, namespace) if namespace is not None else key
+
+    def scopes(parent, anonymous_only=False):
+        while parent is not None:
+            key = unit_identity(parent)
+            yield scope_keys[key]
+            container = by_key[key]
+            if anonymous_only and namespaces.get((container['filePath'], container['startByte'])) != '':
+                return
+            parent = container['parent']
+        yield None
+
     for owner in units:
         for name in owner['uses']:
             matches = [u for u in units if name in u['names'] and unit_identity(u) != unit_identity(owner)]
-            same_scope = [u for u in matches if u['filePath'] == owner['filePath'] and u['parent'] == owner['parent']]
-            same_file = [u for u in matches if u['filePath'] == owner['filePath'] and u['parent'] is None]
-            matches = same_scope or same_file or [u for u in matches if u['kind'] == 'fixture' and Path(u['filePath']).name == 'conftest.py']
+            visible = []
+            # 逐层查找词法作用域，C++匿名命名空间成员也可在其外层作用域使用。
+            for scope in scopes(owner['parent']):
+                visible = [u for u in matches if u['filePath'] == owner['filePath'] and
+                           scope in scopes(u['parent'], anonymous_only=True)]
+                if visible:
+                    break
+            matches = visible or [u for u in matches if u['kind'] == 'fixture' and Path(u['filePath']).name == 'conftest.py']
             for target in matches:
                 result.append(_link(owner, target, 'references', 'load' if owner['kind'] in {'import', 'global', 'container'} else 'call', len(matches) == 1))
         if owner['kind'] == 'container':
