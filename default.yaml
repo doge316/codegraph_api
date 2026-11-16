@@ -7,3 +7,4 @@ codegraph:
   timeout_seconds: 120
 localization:
   llm_enabled: false
+  assembly_llm_enabled: false

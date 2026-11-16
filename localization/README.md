@@ -34,6 +34,7 @@ codegraph:
   timeout_seconds: 120
 localization:
   llm_enabled: false
+  assembly_llm_enabled: false
 ```
 
 主流程读取后，将配置直接传入 `Localization(config)`，实例绑定配置中的翻译对，地址、超时和LLM开关均按配置取值
@@ -90,7 +91,7 @@ LLM_TEMPERATURE=0
 LLM_MAX_OUTPUT_TOKENS=2048
 ```
 
-以上六项为必填，`LLM_THINKING` 可选，接口1在启用LLM且存在待复核用例时调用模型，组装在 `localization.llm_enabled` 开启时逐轮调用模型
+以上六项为必填，`LLM_THINKING` 可选，接口1的开关由 `plan_tests` 的 `use_llm` 参数控制，示例使用 `localization.llm_enabled`，组装使用独立的 `localization.assembly_llm_enabled` 配置，开启后逐轮调用模型，旧配置缺少该项时沿用 `llm_enabled`
 
 ## 共享测试分析
 

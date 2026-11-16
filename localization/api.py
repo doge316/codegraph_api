@@ -26,9 +26,10 @@ class Localization:
     @request_scope
     def assemble_tests(self, batches, test_directories, *, output_dir=None):
         from .assembly import assemble_tests
+        settings = self.config['localization']
         return assemble_tests(batches, test_directories, output_dir=output_dir,
                               language=self.target, graph=self.graph,
-                              use_llm=self.config['localization']['llm_enabled'])
+                              use_llm=settings.get('assembly_llm_enabled', settings.get('llm_enabled')))
 
 
     @request_scope
