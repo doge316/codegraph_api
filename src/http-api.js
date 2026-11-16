@@ -67,7 +67,7 @@ export function createHttpApi() {
             }
             const repository = await manager.getRepository(body.projectRoot);
             return repository.initialize(body.options);
-        }, { detail: routeDocumentation('initialize', '初始化仓库', '仅用于尚未建库的仓库。索引完成后缓存 function、method、class、struct、interface 五类节点。', resultSchema.initialize, '仓库管理'), body: t.Object({
+        }, { detail: routeDocumentation('initialize', '初始化仓库', '仅用于尚未建库的仓库。索引完成后缓存五类符号节点，并构建函数、类、文件依赖图。', resultSchema.initialize, '仓库管理'), body: t.Object({
             projectRoot,
             options: t.Optional(t.Object({ language: t.Optional(t.Union([
                 t.String({ minLength: 1 }),
@@ -78,7 +78,7 @@ export function createHttpApi() {
         .post('/sync', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.sync();
-        }, { body: rootBody, detail: routeDocumentation('sync', '同步代码索引', '沿用初始化语言策略更新索引并刷新节点缓存。等待同步完成后再查询。', resultSchema.sync, '仓库管理') })
+        }, { body: rootBody, detail: routeDocumentation('sync', '同步代码索引', '沿用初始化语言策略更新索引、刷新节点缓存并全量重建依赖图。等待同步完成后再查询。', resultSchema.sync, '仓库管理') })
         .post('/getAllFunctions', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getAllFunctions();
@@ -86,11 +86,11 @@ export function createHttpApi() {
         .post('/getCallees', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getCallees(body.key);
-        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用关系', 'key 必须唯一匹配函数或方法。返回入口 key、去重后的直接被调用函数 key 及原生 calls 边；边保留自递归调用。', resultSchema.getCallees) })
+        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用关系', 'key 必须唯一匹配函数或方法。从预构建依赖图读取调用关系，返回入口 key、去重后的直接被调用函数 key 及原生 calls 边；边保留自递归调用。', resultSchema.getCallees) })
         .post('/getContent', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getContent(body.input);
-        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持五类符号的三元 key，或 { kind: "file", filePath }。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
+        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持五类符号的三元 key，或 { kind: "file", filePath }。C++ 类型会全局查找类外方法实现，C# partial 会查找匹配部分并合并到 source；node 和 filePath 保留输入位置。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
             projectRoot,
             input: t.Union([nodeKey, t.Object({ kind: t.Literal('file'), filePath: t.String({ minLength: 1, description: '仓库内文件的相对路径', examples: ['src/worker.py'] }) })])
         }) })
@@ -98,17 +98,6 @@ export function createHttpApi() {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getLocation(body.key);
         }, { body: keyBody, detail: routeDocumentation('getLocation', '查询函数或方法的位置', '返回函数或方法的 key、相对文件路径及 SDK 记录的最近所属 class、struct 或 interface 的 key；无所属类型时 container 为 null。', resultSchema.getLocation) })
-        .post('/getSourceUnit', async ({ body }) => {
-            const repository = await manager.getRepository(body.projectRoot);
-            return repository.getSourceUnit(body.input ?? body.key);
-        }, { body: t.Union([
-            t.Object({ projectRoot, input: t.Union([nodeKey, fileSelector]) }),
-            t.Object({ projectRoot, key: nodeKey })
-        ]), detail: routeDocumentation('getSourceUnit', '提取源码单元（CodeGraph 基础版）', '需要已初始化索引。input 接受符号 key 或文件选择器，也兼容 key 字段。保守返回完整所在文件及文件级已解析直接依赖；跨文件实现和上下文完整性见 warnings。getContent 保留原行为。', resultSchema.getSourceUnit) })
-        .post('/getTestAnalysis', async ({ body }) => {
-            const repository = await manager.getRepository(body.projectRoot);
-            return repository.getTestAnalysis();
-        }, { body: rootBody, detail: routeDocumentation('getTestAnalysis', '分析公有测试（CodeGraph 基础版）', 'projectRoot 为已建索引的公有测试目录。按名称或装饰器识别测试候选，返回已解析显式依赖和图关系事实。无法确认隐式 fixture、对象来源及传参，warnings 为原因字符串数组。', resultSchema.getTestAnalysis) })
         .post('/getDependencies', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getDependencies(body.level, body.input);
@@ -116,5 +105,5 @@ export function createHttpApi() {
             projectRoot,
             level: t.Union([t.Literal('class'), t.Literal('file')], { description: '依赖聚合层级' }),
             input: t.Union([nodeKey, fileSelector])
-        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '查询直接依赖并按目标去重。class 支持 calls、extends、implements、instantiates；file 还包含 imports。class 目标和文件目标分别返回三元 key 与文件选择器。', resultSchema.getDependencies) });
+        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '从预构建依赖图查询直接依赖并按目标去重。class 仅按 SDK 包含关系聚合，支持 calls、extends、implements、instantiates；file 还包含 imports。class 目标和文件目标分别返回三元 key 与文件选择器。', resultSchema.getDependencies) });
 }

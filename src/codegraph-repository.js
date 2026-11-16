@@ -4,13 +4,14 @@ import codegraph from '@colbymchenry/codegraph';
 import { normalizeLanguages, collectLanguageFiles } from './language-scope.js';
 import { getCallees, getContent, getAllFunctions, getLocation, getDependencies } from './graph-queries.js';
 import { NodeCache } from './node-cache.js';
-import { getSourceUnit, getTestAnalysis } from './analysis-queries.js';
+import { DependencyCache } from './dependency-cache.js';
 
 const POLICY_PATH = '.codegraph/repository-api.json';
 
 /** Repository analyzer backed by the official CodeGraph SDK. */
 export class CodeGraphRepository {
     #nodeCache;
+    #dependencyCache;
 
     constructor(projectRoot) {
         if (typeof projectRoot !== 'string' || projectRoot.length === 0) {
@@ -18,6 +19,7 @@ export class CodeGraphRepository {
         }
         this.projectRoot = path.resolve(projectRoot);
         this.#nodeCache = new NodeCache(this.projectRoot);
+        this.#dependencyCache = new DependencyCache(this.projectRoot);
     }
 
     async initialize(options) {
@@ -28,6 +30,7 @@ export class CodeGraphRepository {
         }
         const cg = await codegraph.CodeGraph.init(this.projectRoot, { index: false });
         this.#nodeCache.clearMemory();
+        this.#dependencyCache.clearMemory();
         try {
             await fs.writeFile(path.join(this.projectRoot, POLICY_PATH), JSON.stringify({
                 version: 1,
@@ -45,9 +48,10 @@ export class CodeGraphRepository {
                 result = await this.syncSelectedLanguages(cg, languages);
             }
             await this.#nodeCache.refreshNodeCache(cg);
+            await this.#dependencyCache.refresh(cg);
             return result;
         } catch (error) {
-            await this.#nodeCache.invalidate();
+            await Promise.all([this.#nodeCache.invalidate(), this.#dependencyCache.invalidate()]);
             throw error;
         } finally {
             cg.close();
@@ -101,21 +105,27 @@ export class CodeGraphRepository {
         const languages = await this.readLanguages();
         return this.withGraph(async (cg) => {
             this.#nodeCache.clearMemory();
+            this.#dependencyCache.clearMemory();
             try {
                 const result = languages === null
                     ? await cg.sync()
                     : await this.syncSelectedLanguages(cg, languages);
                 await this.#nodeCache.refreshNodeCache(cg);
+                await this.#dependencyCache.refresh(cg);
                 return result;
             } catch (error) {
-                await this.#nodeCache.invalidate();
+                await Promise.all([this.#nodeCache.invalidate(), this.#dependencyCache.invalidate()]);
                 throw error;
             }
         });
     }
 
     async getCallees(key) {
-        return this.withGraph(async (cg) => getCallees(cg, await this.#nodeCache.findNode(key, cg)), true);
+        return this.withGraph(async (cg) => {
+            const node = await this.#nodeCache.findNode(key, cg);
+            const graph = await this.#dependencyCache.getGraph(cg);
+            return getCallees(graph, node);
+        }, true);
     }
 
     async getContent(input) {
@@ -135,19 +145,11 @@ export class CodeGraphRepository {
         return this.withGraph(async (cg) => getLocation(cg, await this.#nodeCache.findNode(key, cg)), true);
     }
 
-    async getSourceUnit(input) {
-        return this.withGraph(cg => getSourceUnit(cg, this.projectRoot, input), true);
-    }
-
-    async getTestAnalysis() {
-        return this.withGraph(cg => getTestAnalysis(cg, this.projectRoot), true);
-    }
-
     async getDependencies(level, input) {
         return this.withGraph(async (cg) => {
             if (level === 'class') {
                 const node = await this.#nodeCache.findNode(input, cg);
-                return getDependencies(cg, node, level);
+                return getDependencies(await this.#dependencyCache.getGraph(cg), node, level);
             }
             if (level === 'file') {
                 if (!input || input.kind !== 'file' || typeof input.filePath !== 'string' || !input.filePath.trim()) {
@@ -169,11 +171,12 @@ export class CodeGraphRepository {
                     error.code = 'INVALID_SELECTOR';
                     throw error;
                 }
-                const nodes = cg.getNodesInFile(filePath);
-                const entry = nodes.find((node) => node.kind === 'file') || { id: filePath, kind: 'file', filePath };
-                return getDependencies(cg, entry, level);
+                const entry = { kind: 'file', filePath };
+                return getDependencies(await this.#dependencyCache.getGraph(cg), entry, level);
             }
-            return getDependencies(cg, null, level);
+            const error = new Error('level must be class or file.');
+            error.code = 'INVALID_SELECTOR';
+            throw error;
         }, true);
     }
 }

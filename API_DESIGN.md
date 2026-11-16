@@ -11,8 +11,6 @@
 | `getAllFunctions()` | 无 | 返回函数和方法的 NodeKey 数组 |
 | `getLocation(key)` | `{ name, filePath, startLine }` | 返回 `{ key, filePath, container }`，查询函数或方法的定义归属 |
 | `getDependencies(level, input)` | class: `NodeKey`；file: `FileSelector` | 返回 `{ entry, dependencies }`，按目标去重的直接 class/file 依赖 |
-| `getSourceUnit(input)` | `NodeKey` 或 `FileSelector` | CodeGraph 基础版：完整文件上下文及已解析文件级直接符号依赖 |
-| `getTestAnalysis()` | 无 | CodeGraph 基础版：测试候选、显式辅助依赖闭包及图关系事实 |
 
 所有方法返回 Promise。`getAllFunctions`、`getCallees`、`getLocation` 的符号返回值使用三元 key；调用边仍保留 SDK 原生结构，边的 source/target 仍为内部节点 ID。`getContent` 返回原生节点，完整文件没有对应 file 节点时，`node` 可以为 null。
 
@@ -31,8 +29,6 @@
 | `/getContent` | `{ projectRoot, input }` |
 | `/getLocation` | `{ projectRoot, key }` |
 | `/getDependencies` | `{ projectRoot, level, input }` |
-| `/getSourceUnit` | `{ projectRoot, input }`，兼容 `{ projectRoot, key }` |
-| `/getTestAnalysis` | `{ projectRoot }`，projectRoot 为公有测试目录 |
 
 请求使用 `Content-Type: application/json`。`projectRoot` 必须是服务所在机器上的现有仓库绝对路径。`key` 是三元 key，`input` 是三元 key 或文件选择器。初始化支持省略 options，语言参数沿用现有业务规则。
 
@@ -42,20 +38,11 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 
 新增代码职责：`server.js` 负责启动与退出，`http-api.js` 负责路由、参数及错误转换，`repository-manager.js` 负责实例复用。HTTP 层没有增加数据库表、节点查询方法或缓存格式，也不负责上传代码文件。
 
-## 初始化与更新
+## 查询能力边界
 
-新增分析接口复用 `withGraph(..., true)`，要求目录已初始化，读取当前索引，不触发初始化、同步或测试执行。源码变动后先同步。只使用 CodeGraph SDK 和文件读取，不引入语言解析或框架收集依赖。
+查询接口要求目录已初始化，读取当前索引，不触发初始化、同步或测试执行。源码变动后先同步。只使用 CodeGraph SDK 和文件读取，不引入语言解析或框架收集依赖。
 
-## 基础分析接口的实际边界
-
-详细边界与反例见 [分析接口边界说明](./ANALYSIS_BOUNDARIES.md)。
-
-`src/analysis-queries.js` 实现两个基础接口。与完整需求的差异通过返回的字符串 warnings 明确说明：
-
-- getSourceUnit 按 key 精确查找 SDK 节点，支持五类缓存之外的常量、别名等索引实体；同 key 多匹配返回 AMBIGUOUS_NODE。为保留上下文返回完整所在文件（含其他声明），不假定 SDK 能补齐跨文件实现。dependencies 是该文件中 calls/extends/implements/instantiates/references/type_of/returns/imports 已解析边的外部符号目标，按 key 去重；同文件实体已覆盖，file 目标没有可继续提取的符号 key 时提示。
-- getTestAnalysis 按函数/方法节点名称及 SDK decorators 识别候选，不执行 pytest 收集。辅助实体按测试文件及 test/helper/fixture 路径启发式分类，从入口求已解析关系闭包并防止循环。interfaces 仅记录入口直接 calls/instantiates 指向的非辅助实体名称，分类不是已确认的业务身份。
-- 每个 case 的 contents 保留入口及已解析辅助实体所在文件全文。facts 使用图边 kind、owner key、target key 或 null、consumer 名称、filePath；仅当 SDK 边提供有效 line 时返回 startLine，不从函数定义行伪造调用位置。缺少对象数据流，不输出 producer/传参位置/endLine 等推断字段。
-- warnings 始终包含覆盖限制；全局没有识别到测试也返回提示。未解析边目标增加具体警告。fixture 注入、autouse、参数化、类外实现和 partial 完整性均未实现。此版本不能等同于《需求补充.md》的完整分析方案。
+详细说明见 [查询能力边界说明](./ANALYSIS_BOUNDARIES.md)。测试身份、隐式 fixture、对象传参、跨文件完整类型和外部导入分类不属于基础查询接口的保证范围。
 
 ## 初始化与更新流程
 
@@ -63,7 +50,7 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 
 `sync()` 读取保存的语言策略。无限制时使用 `cg.sync()`；有限制时合并当前语言文件与数据库已有文件路径，识别新增、修改和删除。查询不会自动同步源码。
 
-两个流程完成索引操作后，复用当前 SDK 连接执行内部 `refreshNodeCache(cg)`。原生 SyncResult 的 `failedFilePaths` 仍需调用者检查；缓存反映数据库当前状态。
+两个流程完成索引操作后，复用当前 SDK 连接依次刷新符号缓存和全量构建依赖图；任一步抛错时两份缓存均失效。原生 SyncResult 的 `failedFilePaths` 仍需调用者检查；缓存反映数据库当前状态。
 
 ## 五类符号缓存
 
@@ -74,7 +61,17 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 - 新实例首次符号查询读取 JSON；缓存缺失、损坏、结构无效或版本不兼容时，从现有数据库重建，不要求重新初始化。
 - 更新开始清空当前实例内存；更新或缓存刷新抛错时使磁盘缓存失效，错误继续向上传播。下次查询按数据库现状重建。
 
-缓存保存符号元数据。key 匹配不访问数据库；后续调用关系和源码查询仍使用 SDK。多次并发的首次查询共用一次缓存加载。不支持同一仓库并发更新与查询，也不自动刷新其他实例已有内存缓存；更新后其他实例应重新创建。不要混用外部 CLI/SDK 更新数据库；本模块不检测外部更新或进程突然中断后留下的旧缓存。
+缓存保存符号元数据。key 匹配不访问数据库；后续调用/依赖关系读取预构建依赖图，源码查询仍使用 SDK。多次并发的首次查询共用一次缓存加载。不支持同一仓库并发更新与查询，也不自动刷新其他实例已有内存缓存；更新后其他实例应重新创建。不要混用外部 CLI/SDK 更新数据库；本模块不检测外部更新或进程突然中断后留下的旧缓存。
+
+## 依赖图
+
+`src/dependency-graph.js` 通过 SDK NODE_KINDS / getNodesByKind 读取所有节点种类，通过 getOutgoingEdgesFrom 批量读取 contains、calls、extends、implements、instantiates、imports。contains 用于确定最近所属类型；多个包含父节点时沿用 SDK getAncestors 按源 ID 排序取第一条的行为，循环包含关系防环终止。没有额外的 C++ 类外归属推断或 C# partial 合并。
+
+持久格式为 `{ version: 1, nodes, edges, classDependencies, fileDependencies }`，nodes 保存 ID、种类及三元 key 所需字段；edges 保存 SDK 原生边。聚合项为 `{ source, target, edgeIndices }`，保留关系依据。函数调用直接由 calls 边建立邻接表，class/file 表在初始化和同步时提前聚合。去重、排除自身及直接依赖范围保持接口约定；目标结果确定排序。dangling calls 仍保留原始边，不生成不存在的目标 key。
+
+`src/dependency-cache.js` 将图写入 `.codegraph/dependencies-cache.json.tmp`，重命名替换正式图后安装内存图。查询首次加载持久图，缺失、JSON 损坏、结构无效或版本不兼容时用当前 SDK 索引重建；并发首次查询复用一个加载任务。IO 权限等错误直接传播。构建/替换失败清理临时文件并失效旧图；仓库更新失败同时失效符号缓存。
+
+查询仍通过 withGraph 打开并关闭只读连接，校验已建库状态；缓存就绪后，这两个接口不再调用 SDK 节点关系查询。既有禁止同仓库并发更新/查询、其他实例需重建、外部更新及进程中断缓存不自动检测的限制同时适用于依赖图。
 
 ## 内部匹配与查询
 
@@ -84,15 +81,17 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 2. 一个匹配：返回索引中的完整节点，后续使用其 `id`。
 3. 多个匹配：抛 `AMBIGUOUS_NODE`，`error.candidates` 提供候选完整节点，不自动选第一个。
 
-`getCallees(key)` 匹配后校验节点是 function 或 method。读取 `cg.getOutgoingEdges(node.id)`，仅保留 calls 边；直接目标按 ID 去重并排除入口，自递归的边仍保留。entry 和 functions 中的节点投影为三元 key，edges 保留原生边。只返回图中已解析的直接调用，不递归查询间接调用。
+`getCallees(key)` 匹配后校验节点是 function 或 method。从依赖图 calls 邻接表读取原始调用边；直接目标按 ID 去重并排除入口，自递归的边仍保留。entry 和 functions 中的节点投影为三元 key，edges 保留原生边。只返回图中已解析的直接调用，不递归查询间接调用。
 
-`getContent(key)` 匹配后校验节点属于五类符号，再用 `await cg.getCode(node.id)` 获取源码。完整文件选择器绕过符号匹配，通过文件系统读取 UTF-8 内容，并查询可选的 file 节点；原有路径边界检查保留。
+`getContent(key)` 匹配后校验节点属于五类符号。函数、方法及其他语言类型仍用 `await cg.getCode(node.id)` 获取单节点源码。C++ / C# 类型由 `src/class-content.js` 在每次查询时遍历全局索引：C++ 收集完整类型作用域匹配的类外方法，包含嵌套类型的方法；优先沿包含关系，缺失时以限定名及已解析 imports 的文件可见性消歧。C# 核对源码声明中的 partial、完整限定名、泛型数量和外层类型，再按最近 csproj 项目范围关联；没有项目文件时以仓库为范围，多项目无法区分时返回 AMBIGUOUS_NODE。不执行 MSBuild。
+
+各片段使用 SDK getCode 读取，再根据行列范围裁剪、去重并以空行连接；C++ 类声明优先、实现按路径和行列排序，C# 部分按路径和行列排序。node 和 filePath 保留输入命中节点，source 可以跨文件；不生成可直接编译的完整单元，不补造 SDK 未索引的成员。关联缓存仅在当前调用内使用。完整文件选择器绕过符号匹配，通过文件系统读取 UTF-8 内容，并查询可选的 file 节点；原有路径边界检查保留。源码拼接不使用依赖图，其他接口的图查询逻辑见对应章节。
 
 `getAllFunctions()` 仍合并 function 和 method，按文件、起始行、ID 排序后投影为三元 key，不负责初始化缓存。
 
 `getLocation(key)` 复用 `findNode(key)` 并校验节点为 function 或 method。文件直接取 `node.filePath`；通过 `cg.getAncestors(node.id)` 按从近到远的顺序查找首个 class、struct 或 interface，作为 `container`。返回 `{ key, filePath, container }`，key 和非空 container 均为三元 key，不增加名称索引或变更缓存格式。嵌套类选择最近的所属类型，方法内的嵌套函数沿祖先关系查找所属类型。未找到时 `container` 为 null，包括文件级函数或 SDK 未记录完整包含关系的情况；不据此推断源码中一定没有所属类。不存在和歧义错误沿用现有 key 查询规则。
 
-`getDependencies(level, input)` 只返回 `{ entry, dependencies }`，dependencies 按目标去重，不返回边种类或数量。class 层输入必须唯一匹配 class、struct 或 interface，扫描 SDK 可解析边并将符号端点映射到自身或最近所属类型，聚合 `calls`、`extends`、`implements`、`instantiates`，排除同类型依赖。file 层要求仓库内存在的文件选择器，按 `filePath` 聚合 `imports` 及上述符号关系，排除同文件关系。class 目标为 NodeKey，file 目标为 FileSelector。只返回直接关系，不计算传递依赖；关系缺失时结果为空数组。
+`getDependencies(level, input)` 只返回 `{ entry, dependencies }`，dependencies 按目标去重，不返回边种类或数量。class 层输入必须唯一匹配 class、struct 或 interface，读取预构建的类依赖邻接表；建图时按 SDK contains 关系将符号端点映射到自身或最近所属类型，聚合 `calls`、`extends`、`implements`、`instantiates`，排除同类型依赖。file 层要求仓库内存在的文件选择器，读取预构建的文件依赖邻接表；建图时按 `filePath` 聚合 `imports` 及上述符号关系，排除同文件关系。class 目标为 NodeKey，file 目标为 FileSelector。只返回直接关系，不计算传递依赖；关系缺失时结果为空数组。
 
 无效输入或类型不适用抛 `INVALID_SELECTOR`；源码不可用抛 `SOURCE_NOT_FOUND`。SDK 和文件系统错误直接传播。
 

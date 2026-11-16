@@ -42,8 +42,6 @@ npm start
 | `/getContent` | `{ "projectRoot": "/path/to/repo", "input": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
 | `/getLocation` | `{ "projectRoot": "/path/to/repo", "key": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
 | `/getDependencies` | `{ "projectRoot": "/path/to/repo", "level": "class", "input": { "name": "Worker", "filePath": "src/worker.py", "startLine": 1 } }` |
-| `/getSourceUnit` | `{ "projectRoot": "/path/to/repo", "input": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
-| `/getTestAnalysis` | `{ "projectRoot": "/path/to/public_tests" }` |
 
 `/initialize` 的 `options` 可省略；`language` 支持字符串、非空字符串数组或 null，含义与 JS 接口一致。读取整个文件时，`/getContent` 的 `input` 改为 `{ "kind": "file", "filePath": "src/worker.py" }`。`filePath` 相对于 `projectRoot`，`startLine` 从 1 开始。
 
@@ -122,35 +120,7 @@ file_dependencies = call(
 
 ## 直接使用 JavaScript
 
-### CodeGraph 基础分析接口
-
-完整能力边界、字段含义及测试组装限制见 [分析接口边界说明](./ANALYSIS_BOUNDARIES.md)。
-
-`getSourceUnit` 和 `getTestAnalysis` 只使用已有 CodeGraph 索引，不增加语言解析器，也不会导入或执行测试。目标目录需要先 `initialize`；源码变动后先 `sync`。`getContent` 保留原有接口与返回结构。
-
-```javascript
-const repository = createRepository('/absolute/path/to/project');
-const unit = await repository.getSourceUnit({
-    name: 'run', filePath: 'src/worker.py', startLine: 8
-});
-const fileUnit = await repository.getSourceUnit({ kind: 'file', filePath: 'src/worker.py' });
-
-const tests = createRepository('/absolute/path/to/public_tests');
-// 测试目录需单独建库；已有库不要重复 initialize。
-const analysis = await tests.getTestAnalysis();
-```
-
-`getSourceUnit` 返回 `{ entry, contents, dependencies, warnings }`。HTTP 使用 `input`，也兼容需求示例中的 `key` 字段。符号可为索引中有三元 key 的函数、方法、类型、常量等。当前为保留导入、装饰器和全局声明，`contents` 保守返回完整所在文件，可能包含无关代码；依赖也按该文件中图上已解析的直接关系提取。同文件符号已被源码覆盖，不再列为依赖。外部符号依赖可以继续用 key 查询，但不自动合并 C++ 类外实现或 partial。
-
-`getTestAnalysis` 返回 `{ cases, warnings }`。每项 case 为 `{ entry, interfaces, dependencies, contents, facts, warnings }`：
-
-- entry 是一个测试候选 key，按名称 `test_…`、`testX…`、`test` 或 Test/Fact 等装饰器识别，并非框架正式收集结果。
-- interfaces 是入口图中直接 calls/instantiates 指向的候选被测接口名称。测试文件、tests/helper/fixture 路径中的实体启发式视为辅助实体；可能误分类，warnings 会声明限制。
-- dependencies 是已解析辅助依赖的递归闭包，以 key 去重；contents 保留测试和这些辅助实体所在文件全文，不保证可以直接独立运行。
-- facts 仅记录 SDK 已有边：`kind`、`owner`、`target`、`consumer`、`filePath`，边有行号时才返回 `startLine`。不会伪造 producer、argumentIndex、接收者或表达式 endLine。
-- warnings 是原因字符串数组。隐式 fixture、autouse、参数化、对象来源和传参分析尚不支持，不能把空依赖列表解释为没有这些依赖。顶层 warnings 还说明测试发现的覆盖限制，包括没有发现候选的情况。
-
-两接口返回的 `contents` 均使用现有 `{ node, filePath, source }` 结构，全文没有 SDK file 节点时 node 为 null。路径以本次 projectRoot 为基准。跨文件符号与未解析目标不能保证完整；检查 warnings 后再决定是否用于自动组装。
+基础查询的能力范围见 [查询能力边界说明](./ANALYSIS_BOUNDARIES.md)。测试框架识别、对象数据流分析和跨文件完整源码组装由调用方负责。
 
 `src/index.js` 导出 `CodeGraphRepository` 和 `createRepository()`。应用代码调用工厂创建实现：
 
@@ -246,7 +216,7 @@ const result = await repository.getCallees({
 
 例如 `entry -> helper -> total -> add`：`functions` 为 `[helper]`，不包含间接调用的 `total`、`add`。
 
-实现取 `cg.getOutgoingEdges(node.id)`（内部解析出的节点 ID） 中的 `calls` 边，返回直接调用目标。保留实际调用边用于还原调用位置，函数结果按节点 ID 去重，并排除入口自己；自递归调用边保留在 `edges` 中。方法之间、函数与方法之间的 `calls` 边使用同一流程。
+实现从预先构建的依赖图读取入口节点的 `calls` 邻接关系，返回直接调用目标；图构建时从 SDK 批量读取原始边。保留实际调用边用于还原调用位置，函数结果按节点 ID 去重，并排除入口自己；自递归调用边保留在 `edges` 中。方法之间、函数与方法之间的 `calls` 边使用同一流程。
 
 这是**已构建图中的直接调用结果**。CodeGraph 构图漏掉的动态调用、宏调用等不会被补出；未解析到项目节点的外部库函数也无法返回源码节点。
 
@@ -278,7 +248,15 @@ const fileContent = await repository.getContent({ kind: 'file', filePath: 'servi
 }
 ```
 
-函数/方法/类/结构体/接口使用 `await cg.getCode(id)`，按 SDK 的源码区间读取；整个文件通过文件系统读取完整 UTF-8 内容。返回的 `source` 是本接口组织的字段，不是往原生 Node 上添加的属性。文件路径相对于仓库根目录，不能越出仓库。
+函数和方法仍使用 `await cg.getCode(id)` 读取指定节点源码；整个文件通过文件系统读取完整 UTF-8 内容。C++ / C# 类型查询增加以下合并行为：
+
+- C++：每次查询遍历索引中的类型和方法，按完整限定名及包含关系收集类外实现，包括重载、构造/析构和嵌套类的类外方法。多个同名类型通过 SDK 已解析的 include/import 文件可见性区分；无法消歧时返回 `AMBIGUOUS_NODE`。
+- C#：每次查询遍历同种类型节点，将完整限定名、泛型参数数量及外层类型匹配的 `partial` 部分合并。存在 `.csproj` 时按最近的项目文件隔离；没有项目文件时以整个索引仓库为匹配范围。多个项目文件无法区分时返回歧义，不执行 MSBuild 或评估链接源码配置。
+- `source` 返回去重后的源码片段，以空行连接；C++ 先返回类声明，再按文件路径、行列排序附加实现，C# 各部分按文件路径、行列排序。已包含在类型片段中的成员不重复追加。合并片段按 SDK 的行列位置裁剪，避免引入同一行的其他声明。
+
+返回结构仍为 `{ node, filePath, source }`：`node` 和 `filePath` 始终是输入命中的节点和文件，`source` 可以来自多个文件。合并不添加 namespace、using、include 或其他依赖，不保证结果可直接编译。只收集 SDK 已索引的声明和方法；SDK 未生成节点的静态字段类外定义等内容无法补齐。类关联结果不做跨调用缓存，源码修改后仍需 `sync()`。
+
+其他语言类型保留单节点读取。返回的 `source` 是本接口组织的字段，不是往原生 Node 上添加的属性。文件路径相对于仓库根目录，不能越出仓库。
 
 ## 5. 获取项目中全部函数
 
@@ -317,13 +295,25 @@ const location = await repository.getLocation({
 
 `initialize()` 索引完成和 `sync()` 更新完成后，内部 `loadSymbolNodes(cg)` 加载 function、method、class、struct、interface 五类完整节点。`refreshNodeCache(cg)` 将 `{ version: 1, nodes: [...] }` 写入**目标仓库**的 `.codegraph/nodes-cache.json.tmp`，写完后重命名为 `.codegraph/nodes-cache.json` 替换旧文件，再建立内存索引。`getAllFunctions()` 仍只查询函数和方法，不承担缓存加载职责。
 
-新实例首次按 key 查询时读取 JSON 并建立内存索引；缓存缺失、JSON 损坏、结构无效或版本不兼容时，从已有数据库重建，无须重新初始化。后续 key 到节点 ID 的匹配不查询数据库；调用边和源码仍由 SDK 读取。读取整个文件不依赖符号缓存。
+新实例首次按 key 查询时读取 JSON 并建立内存索引；缓存缺失、JSON 损坏、结构无效或版本不兼容时，从已有数据库重建，无须重新初始化。后续 key 到节点 ID 的匹配不查询数据库；调用边从依赖图读取，源码仍由 SDK 读取。读取整个文件不依赖符号缓存。
 
 更新开始清空当前实例内存；更新或缓存生成抛出异常时删除持久缓存并传播错误，后续查询从数据库重建。成功写入使用临时文件替换，不先删除正式文件。`sync()` 仍返回原生结果；如包含失败文件，缓存反映数据库已有节点，不代表每个源码文件都同步成功。
 
 通过本模块修改索引后使用当前实例查询；其他已加载缓存的实例不会自动感知更新，应重新创建。不要并发更新和查询同一仓库，也不要混用外部 CLI/SDK 修改索引；本实现不检测外部更新或进程突然退出期间留下的旧缓存。
 
 `getCallees` 只接受函数或方法；`getContent` 支持上述五类符号或文件选择器。无效输入或节点类型不适用抛 `INVALID_SELECTOR`；源码不可用抛 `SOURCE_NOT_FOUND`。SDK 和文件系统错误直接传播。
+
+## 依赖图构建与缓存
+
+`initialize()` 和 `sync()` 完成 SDK 索引及符号缓存刷新后，全量构建依赖图。通过公开 SDK 获取所有节点类型和 `contains`、`calls`、`extends`、`implements`、`instantiates`、`imports` 边，提前生成函数调用、类依赖和文件依赖的邻接关系。
+
+依赖图独立保存到目标仓库 `.codegraph/dependencies-cache.json`，不修改 SDK 内部数据库。内容包括版本、节点 ID/key 元数据、原始边，以及类/文件聚合关系；聚合关系的 `edgeIndices` 指回原始边，保留依赖依据。先写 `.tmp`，再重命名替换正式文件，最后安装新内存图。图构建或索引更新抛错时使符号缓存和依赖图均失效，后续查询从数据库重建。
+
+`getCallees` 和 `getDependencies` 的参数及返回结构不变；每次仍打开只读 SDK 连接校验仓库状态，符号 key 由现有节点缓存定位，实际关系及目标从内存图获取，不再逐次查询 SDK 调用边或聚合依赖。新实例从持久图加载；缓存缺失、损坏、结构无效或版本不兼容时从 SDK 重建，并复用并发首次加载。读取失败等真实文件系统错误会传播。
+
+类依赖只按 SDK `contains` 关系映射到最近的 class、struct 或 interface，不额外关联 C++ 类外实现或合并 C# partial。缺少类型归属的端点不计入类聚合；file 依赖按实际文件路径计算。图不加入 `references`、`type_of` 等其他关系，也不计算传递闭包。函数及类目标按文件、行号、ID 排序，文件目标按路径排序；调用边保留原始内容。
+
+更新与查询仍由调用方串行安排。其他实例已加载的依赖图不会自动感知同步，应重新创建实例；直接使用外部 CLI/SDK 更新、进程中断遗留缓存的限制与符号缓存一致。`getContent`、`getLocation` 不使用这份依赖图，保留既有行为。
 
 ## 代码职责
 
@@ -338,6 +328,9 @@ const location = await repository.getLocation({
 | `src/codegraph-repository.js` | 业务方法的实现，SDK 生命周期、同步流程与策略保存  |
 | `src/language-scope.js`       | 语言参数校验、文件语言筛选                            |
 | `src/node-cache.js`           | 内部五类符号加载、持久缓存、内存索引与 key 匹配       |
-| `src/graph-queries.js`        | 调用遍历、内容与定义归属查询                          |
+| `src/graph-queries.js`        | 依赖图查询适配、内容与定义归属查询 |
+| `src/dependency-graph.js`     | SDK 基础关系读取、类/文件依赖聚合与图查询 |
+| `src/dependency-cache.js`     | 依赖图持久化、加载、重建与内存复用 |
+| `src/class-content.js`        | C++ 类外实现与 C# partial 源码的全局查找和合并 |
 
 业务方法都在 `CodeGraphRepository` 中。调用方通过 `createRepository()` 工厂获得实例。缓存模块仅供内部使用；没有读取或改写 CodeGraph 的内部 SQL 表。
