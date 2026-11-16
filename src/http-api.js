@@ -90,7 +90,7 @@ export function createHttpApi() {
         .post('/getContent', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getContent(body.input);
-        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持五类符号的三元 key，或 { kind: "file", filePath }。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
+        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持五类符号的三元 key，或 { kind: "file", filePath }。C++ 类型会全局查找类外方法实现，C# partial 会查找匹配部分并合并到 source；node 和 filePath 保留输入位置。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
             projectRoot,
             input: t.Union([nodeKey, t.Object({ kind: t.Literal('file'), filePath: t.String({ minLength: 1, description: '仓库内文件的相对路径', examples: ['src/worker.py'] }) })])
         }) })

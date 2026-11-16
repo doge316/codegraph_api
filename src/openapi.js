@@ -55,7 +55,11 @@ export const apiDocumentation = {
             filesRemoved: integer, nodesUpdated: integer, durationMs: { type: 'number' }
         }),
         CallResult: object({ entry: ref('NodeKey'), functions: array(ref('NodeKey')), edges: array(ref('Edge')) }),
-        ContentResult: object({ node: nullable(ref('Node')), filePath: string, source: string }),
+        ContentResult: object({
+            node: nullable(ref('Node')),
+            filePath: { type: 'string', description: '输入节点所在文件；合并类型源码可能还来自其他文件' },
+            source: { type: 'string', description: '源码文本；C++ 类型包含已索引类外方法，C# partial 包含匹配部分，片段以空行连接' }
+        }),
         LocationResult: object({ key: ref('NodeKey'), filePath: string, container: nullable(ref('NodeKey')) }),
         FileSelector: object({ kind: { type: 'string', enum: ['file'] }, filePath: string }),
         DependencyResult: object({

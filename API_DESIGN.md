@@ -73,7 +73,9 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 
 `getCallees(key)` 匹配后校验节点是 function 或 method。读取 `cg.getOutgoingEdges(node.id)`，仅保留 calls 边；直接目标按 ID 去重并排除入口，自递归的边仍保留。entry 和 functions 中的节点投影为三元 key，edges 保留原生边。只返回图中已解析的直接调用，不递归查询间接调用。
 
-`getContent(key)` 匹配后校验节点属于五类符号，再用 `await cg.getCode(node.id)` 获取源码。完整文件选择器绕过符号匹配，通过文件系统读取 UTF-8 内容，并查询可选的 file 节点；原有路径边界检查保留。
+`getContent(key)` 匹配后校验节点属于五类符号。函数、方法及其他语言类型仍用 `await cg.getCode(node.id)` 获取单节点源码。C++ / C# 类型由 `src/class-content.js` 在每次查询时遍历全局索引：C++ 收集完整类型作用域匹配的类外方法，包含嵌套类型的方法；优先沿包含关系，缺失时以限定名及已解析 imports 的文件可见性消歧。C# 核对源码声明中的 partial、完整限定名、泛型数量和外层类型，再按最近 csproj 项目范围关联；没有项目文件时以仓库为范围，多项目无法区分时返回 AMBIGUOUS_NODE。不执行 MSBuild。
+
+各片段使用 SDK getCode 读取，再根据行列范围裁剪、去重并以空行连接；C++ 类声明优先、实现按路径和行列排序，C# 部分按路径和行列排序。node 和 filePath 保留输入命中节点，source 可以跨文件；不生成可直接编译的完整单元，不补造 SDK 未索引的成员。关联缓存仅在当前调用内使用。完整文件选择器绕过符号匹配，通过文件系统读取 UTF-8 内容，并查询可选的 file 节点；原有路径边界检查保留。getLocation、getDependencies 和 getCallees 不改变。
 
 `getAllFunctions()` 仍合并 function 和 method，按文件、起始行、ID 排序后投影为三元 key，不负责初始化缓存。
 

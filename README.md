@@ -248,7 +248,15 @@ const fileContent = await repository.getContent({ kind: 'file', filePath: 'servi
 }
 ```
 
-函数/方法/类/结构体/接口使用 `await cg.getCode(id)`，按 SDK 的源码区间读取；整个文件通过文件系统读取完整 UTF-8 内容。返回的 `source` 是本接口组织的字段，不是往原生 Node 上添加的属性。文件路径相对于仓库根目录，不能越出仓库。
+函数和方法仍使用 `await cg.getCode(id)` 读取指定节点源码；整个文件通过文件系统读取完整 UTF-8 内容。C++ / C# 类型查询增加以下合并行为：
+
+- C++：每次查询遍历索引中的类型和方法，按完整限定名及包含关系收集类外实现，包括重载、构造/析构和嵌套类的类外方法。多个同名类型通过 SDK 已解析的 include/import 文件可见性区分；无法消歧时返回 `AMBIGUOUS_NODE`。
+- C#：每次查询遍历同种类型节点，将完整限定名、泛型参数数量及外层类型匹配的 `partial` 部分合并。存在 `.csproj` 时按最近的项目文件隔离；没有项目文件时以整个索引仓库为匹配范围。多个项目文件无法区分时返回歧义，不执行 MSBuild 或评估链接源码配置。
+- `source` 返回去重后的源码片段，以空行连接；C++ 先返回类声明，再按文件路径、行列排序附加实现，C# 各部分按文件路径、行列排序。已包含在类型片段中的成员不重复追加。合并片段按 SDK 的行列位置裁剪，避免引入同一行的其他声明。
+
+返回结构仍为 `{ node, filePath, source }`：`node` 和 `filePath` 始终是输入命中的节点和文件，`source` 可以来自多个文件。合并不添加 namespace、using、include 或其他依赖，不保证结果可直接编译。只收集 SDK 已索引的声明和方法；SDK 未生成节点的静态字段类外定义等内容无法补齐。类关联结果不做跨调用缓存，源码修改后仍需 `sync()`。
+
+其他语言类型保留单节点读取。返回的 `source` 是本接口组织的字段，不是往原生 Node 上添加的属性。文件路径相对于仓库根目录，不能越出仓库。
 
 ## 5. 获取项目中全部函数
 
@@ -309,5 +317,6 @@ const location = await repository.getLocation({
 | `src/language-scope.js`       | 语言参数校验、文件语言筛选                            |
 | `src/node-cache.js`           | 内部五类符号加载、持久缓存、内存索引与 key 匹配       |
 | `src/graph-queries.js`        | 调用遍历、内容与定义归属查询                          |
+| `src/class-content.js`        | C++ 类外实现与 C# partial 源码的全局查找和合并 |
 
 业务方法都在 `CodeGraphRepository` 中。调用方通过 `createRepository()` 工厂获得实例。缓存模块仅供内部使用；没有读取或改写 CodeGraph 的内部 SQL 表。

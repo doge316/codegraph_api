@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { getClassContent } from './class-content.js';
 
 function apiError(code, message) {
     const error = new Error(message);
@@ -146,7 +147,8 @@ export async function getContent(cg, projectRoot, input) {
     if (!isFunction(node) && node.kind !== 'class' && node.kind !== 'struct' && node.kind !== 'interface') {
         throw apiError('INVALID_SELECTOR', 'Content queries accept functions, methods, classes, structs, interfaces, or files.');
     }
-    const source = await cg.getCode(node.id);
+    const merged = await getClassContent(cg, projectRoot, node);
+    const source = merged ?? await cg.getCode(node.id);
     if (source === null || source === undefined) {
         throw apiError('SOURCE_NOT_FOUND', 'The indexed symbol source is unavailable; sync the repository.');
     }

@@ -29,6 +29,7 @@ export interface CallResult {
 export interface ContentResult {
     node: Node | null;
     filePath: string;
+    /** C++ types and C# partial types join indexed declarations/implementations; node/filePath still identify the input. */
     source: string;
 }
 
@@ -52,7 +53,7 @@ export declare class CodeGraphRepository {
     sync(): Promise<SyncResult>;
     /** The key must identify exactly one function or method. */
     getCallees(key: NodeKey): Promise<CallResult>;
-    /** Pass a NodeKey to read a symbol, or a FileSelector to read a whole file. */
+    /** Read a symbol or file; C++ type implementations and matching C# partial parts are assembled on each call. */
     getContent(input: NodeKey | FileSelector): Promise<ContentResult>;
     /** Returns keys for both functions and methods. */
     getAllFunctions(): Promise<NodeKey[]>;
