@@ -51,7 +51,7 @@ export declare class CodeGraphRepository {
     initialize(options?: InitializeOptions): Promise<IndexResult | SyncResult>;
     /** Uses the SDK's native sync, preserving the language selection. */
     sync(): Promise<SyncResult>;
-    /** The key must identify exactly one function or method. */
+    /** Read direct calls from the cached dependency graph; key identifies one function or method. */
     getCallees(key: NodeKey): Promise<CallResult>;
     /** Read a symbol or file; C++ type implementations and matching C# partial parts are assembled on each call. */
     getContent(input: NodeKey | FileSelector): Promise<ContentResult>;
@@ -59,7 +59,7 @@ export declare class CodeGraphRepository {
     getAllFunctions(): Promise<NodeKey[]>;
     /** Find the file and nearest enclosing type of exactly one function or method. */
     getLocation(key: NodeKey): Promise<LocationResult>;
-    /** Return direct class-to-class or file-to-file dependencies, deduplicated by target. */
+    /** Read precomputed class/file dependencies; class ownership uses SDK containment only. */
     getDependencies(level: 'class', input: NodeKey): Promise<DependencyResult<NodeKey, NodeKey>>;
     getDependencies(level: 'file', input: FileSelector): Promise<DependencyResult<FileSelector, FileSelector>>;
 }
