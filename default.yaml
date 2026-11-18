@@ -6,5 +6,8 @@ codegraph:
   base_url: http://127.0.0.1:3000
   timeout_seconds: 120
 localization:
-  llm_enabled: false
-  assembly_llm_enabled: false
+  # static / hybrid / llm，两项独立选择
+  plan_mode: static
+  assembly_mode: static
+mapping:
+  model_path: D:/Models/jina-code-embeddings-1.5b

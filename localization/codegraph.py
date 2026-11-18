@@ -4,6 +4,37 @@ from urllib import request, error
 from contextvars import ContextVar
 from functools import wraps
 from copy import deepcopy
+from pathlib import Path, PurePosixPath
+
+
+def symbol_key(value):
+    """从上游节点或映射候选提取三元key，附加分数和节点元数据留在原记录中。"""
+    if not isinstance(value, dict) or not {'name', 'filePath', 'startLine'} <= value.keys():
+        raise ValueError('符号引用必须包含name、filePath、startLine')
+    name, file, line = value['name'], value['filePath'], value['startLine']
+    if not isinstance(name, str) or not name.strip() or not isinstance(file, str) or not file:
+        raise ValueError('符号名称和路径不能为空')
+    path = PurePosixPath(file)
+    if path.is_absolute() or '..' in path.parts or '\\' in file or ':' in file or path.as_posix() != file:
+        raise ValueError('filePath须为规范的工程内相对路径')
+    if type(line) is not int or line < 1:
+        raise ValueError('startLine须为正整数')
+    return {'name': name, 'filePath': file, 'startLine': line}
+
+
+def symbol_identity(value):
+    key = symbol_key(value)
+    return key['filePath'], key['name'], key['startLine']
+
+
+def rebase_key(value, from_root, to_root):
+    """在工程与公测索引目录之间转换同一符号的相对路径。"""
+    key = symbol_key(value)
+    origin, target = Path(from_root).resolve(strict=True), Path(to_root).resolve(strict=True)
+    path = (origin / key['filePath']).resolve(strict=True)
+    if not path.is_file() or not path.is_relative_to(origin) or not path.is_relative_to(target):
+        raise ValueError('符号路径越过工程或索引范围')
+    return {**key, 'filePath': path.relative_to(target).as_posix()}
 
 _request_cache = ContextVar('localization_graph_cache', default=None)
 
@@ -73,7 +104,7 @@ class CodeGraph:
 
     @staticmethod
     def key(node):
-        return {key: node[key] for key in ("name", "filePath", "startLine")}
+        return symbol_key(node)
 
     def prepare(self, root, language):
         try:
@@ -122,9 +153,10 @@ class CodeGraph:
 
     def location(self, root, node):
         result = self.call("getLocation", root, key=self.key(node))
-        if isinstance(result, dict) and 'node' not in result and isinstance(result.get('key'), dict):
-            result = {**result, 'node': self.content(root, node=result['key']).get('node')}
-        if not isinstance(result, dict) or not isinstance(result.get('filePath'),str) or not isinstance(result.get('node'),dict) or not (result.get('container') is None or isinstance(result.get('container'),dict)):
+        if (not isinstance(result, dict)
+                or not isinstance(result.get('filePath'), str)
+                or result.get('key') != self.key(node)
+                or not (result.get('container') is None or isinstance(result.get('container'), dict))):
             raise GraphError('GRAPH_PROTOCOL_ERROR', '所属类型结果缺少合法位置')
         return result
 
