@@ -86,7 +86,7 @@ export function createHttpApi() {
         .post('/getCallees', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getCallees(body.key);
-        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用关系', 'key 必须唯一匹配函数或方法。从预构建依赖图读取调用关系，返回入口 key、去重后的直接被调用函数 key 及原生 calls 边；边保留自递归调用。', resultSchema.getCallees) })
+        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用关系', 'key 必须唯一匹配函数或方法。从预构建依赖图读取调用关系，返回入口 key、去重后的直接被调用函数 key 、decorators 中应用于入口的装饰器目标 key（函数或类型）、instantiates 中直接实例化的类型 key 及原生 calls/decorates/instantiates 边；边保留自递归调用，不递归展开被调用函数的装饰器。', resultSchema.getCallees) })
         .post('/getContent', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getContent(body.input);
@@ -97,7 +97,7 @@ export function createHttpApi() {
         .post('/getLocation', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getLocation(body.key);
-        }, { body: keyBody, detail: routeDocumentation('getLocation', '查询函数或方法的位置', '返回函数或方法的 key、相对文件路径及 SDK 记录的最近所属 class、struct 或 interface 的 key；无所属类型时 container 为 null。', resultSchema.getLocation) })
+        }, { body: keyBody, detail: routeDocumentation('getLocation', '查询函数或方法的位置', '返回函数或方法的 key、相对文件路径及最近所属 class、struct 或 interface 的 key。优先使用 SDK 包含关系；C++ 类外方法缺少该关系时，结合限定名、using namespace 和头文件可见性解析所属类。无法确定时 container 为 null，多个候选时返回 AMBIGUOUS_NODE。', resultSchema.getLocation) })
         .post('/getDependencies', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getDependencies(body.level, body.input);

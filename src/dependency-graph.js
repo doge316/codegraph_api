@@ -3,7 +3,7 @@ import codegraph from '@colbymchenry/codegraph';
 const TYPES = new Set(['class', 'struct', 'interface']);
 const FUNCTIONS = new Set(['function', 'method']);
 const CLASS_RELATIONS = new Set(['calls', 'extends', 'implements', 'instantiates']);
-const RELATIONS = new Set([...CLASS_RELATIONS, 'imports', 'contains']);
+const RELATIONS = new Set([...CLASS_RELATIONS, 'imports', 'contains', 'decorates']);
 const toKey = n => ({ name: n.name, filePath: n.filePath, startLine: n.startLine });
 const compare = (a, b) => a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine || a.id.localeCompare(b.id);
 const invalid = () => { throw new Error('Invalid dependency graph cache.'); };
@@ -72,6 +72,8 @@ export class DependencyGraph {
     #snapshot;
     #nodes;
     #calls = new Map();
+    #decorators = new Map();
+    #instantiates = new Map();
     #classes = new Map();
     #files = new Map();
 
@@ -80,7 +82,7 @@ export class DependencyGraph {
         const nodes = [...new Map(codegraph.NODE_KINDS.flatMap(kind => cg.getNodesByKind(kind))
             .map(n => [n.id, { id: n.id, kind: n.kind, name: n.name, filePath: n.filePath, startLine: n.startLine }])).values()];
         const edges = cg.getOutgoingEdgesFrom(nodes.map(n => n.id), [...RELATIONS]);
-        return new DependencyGraph({ version: 1, nodes, edges, ...aggregate(nodes, edges) });
+        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, nodes, edges, ...aggregate(nodes, edges) });
     }
 
     constructor(snapshot) {
@@ -96,6 +98,8 @@ export class DependencyGraph {
         snapshot.edges.forEach((edge, index) => {
             if (!edge || typeof edge.source !== 'string' || typeof edge.target !== 'string' || !RELATIONS.has(edge.kind)) invalid();
             if (edge.kind === 'calls') append(this.#calls, edge.source, index);
+            if (edge.kind === 'decorates') append(this.#decorators, edge.source, index);
+            if (edge.kind === 'instantiates') append(this.#instantiates, edge.source, index);
         });
         const validatePairs = (pairs, map, classLevel) => {
             const seen = new Set();
@@ -131,11 +135,25 @@ export class DependencyGraph {
             const target = this.#nodes.get(edge.target);
             if (target && target.id !== node.id && FUNCTIONS.has(target.kind)) functions.set(target.id, target);
         }
+        const decoratorEdges = (this.#decorators.get(node.id) || []).map(index => this.#snapshot.edges[index]);
+        const decorators = new Map();
+        for (const edge of decoratorEdges) {
+            const target = this.#nodes.get(edge.target);
+            if (target) decorators.set(target.id, target);
+        }
+        const instantiationEdges = (this.#instantiates.get(node.id) || []).map(index => this.#snapshot.edges[index]);
+        const instantiatedTypes = new Map();
+        for (const edge of instantiationEdges) {
+            const target = this.#nodes.get(edge.target);
+            if (target && TYPES.has(target.kind)) instantiatedTypes.set(target.id, target);
+        }
         return {
             entry: toKey(node),
+            instantiates: [...instantiatedTypes.values()].sort(compare).map(toKey),
+            decorators: [...decorators.values()].sort(compare).map(toKey),
             functions: [...functions.values()].sort(compare).map(toKey),
             // Do not let a caller mutate the in-memory graph through returned SDK edge objects.
-            edges: structuredClone(edges)
+            edges: structuredClone([...edges, ...decoratorEdges, ...instantiationEdges])
         };
     }
 

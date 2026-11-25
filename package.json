@@ -13,7 +13,9 @@
     }
   },
   "scripts": {
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "postinstall": "node scripts/apply-sdk-patches.cjs",
+    "patch:sdk": "node scripts/apply-sdk-patches.cjs"
   },
   "engines": {
     "node": ">=24 <25"
@@ -23,5 +25,8 @@
     "@elysia/node": "1.4.6",
     "@elysia/openapi": "1.4.16",
     "elysia": "1.4.30"
+  },
+  "devDependencies": {
+    "patch-package": "^8.0.1"
   }
 }

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createCppOwnerResolver, cppMethodScope } from './cpp-owner.js';
 
 const TYPE_KINDS = ['class', 'struct', 'interface'];
 const compare = (a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0)
@@ -114,39 +115,10 @@ async function csharpContent(cg, projectRoot, node) {
     return assemble(cg, parts);
 }
 
-function methodScope(node) {
-    const suffix = `::${node.name}`;
-    return node.qualifiedName?.endsWith(suffix) ? node.qualifiedName.slice(0, -suffix.length) : null;
-}
-
-async function cppContent(cg, node) {
-    const types = TYPE_KINDS.flatMap(kind => cg.getNodesByKind(kind)).filter(n => n.language === 'cpp');
+async function cppContent(cg, projectRoot, node) {
+    const resolver = createCppOwnerResolver(cg, projectRoot);
+    const { types } = resolver;
     const methods = cg.getNodesByKind('method').filter(n => n.language === 'cpp');
-    const typesByName = new Map();
-    for (const type of types) {
-        const entries = typesByName.get(type.qualifiedName) || [];
-        entries.push(type);
-        typesByName.set(type.qualifiedName, entries);
-    }
-    const visibility = new Map();
-    const visibleFiles = filePath => {
-        if (visibility.has(filePath)) return visibility.get(filePath);
-        const seen = new Set();
-        const pending = [filePath];
-        while (pending.length) {
-            const file = pending.pop();
-            if (seen.has(file)) continue;
-            seen.add(file);
-            const nodes = cg.getNodesInFile(file);
-            const edges = cg.getOutgoingEdgesFrom(nodes.map(n => n.id), ['imports']);
-            const targets = cg.getNodesByIds(edges.map(e => e.target));
-            for (const target of targets.values()) {
-                if (typeof target.filePath === 'string' && target.filePath && target.filePath !== file) pending.push(target.filePath);
-            }
-        }
-        visibility.set(filePath, seen);
-        return seen;
-    };
     const members = [node];
     const scopes = new Set([node.qualifiedName]);
     // Nested declarations are already in the source, but their out-of-line members belong in full class content too.
@@ -154,21 +126,10 @@ async function cppContent(cg, node) {
         if (cg.getAncestors(type.id).some(parent => parent.id === node.id)) scopes.add(type.qualifiedName);
     }
     for (const method of methods) {
-        const scope = methodScope(method);
-        if (!scopes.has(scope)) continue;
-        const ancestors = cg.getAncestors(method.id);
-        const owner = ancestors.find(n => TYPE_KINDS.includes(n.kind));
-        if (owner) {
-            if (owner.id === node.id || ancestors.some(n => n.id === node.id)) members.push(method);
-            continue;
-        }
-        const candidates = typesByName.get(scope) || [];
-        const visible = visibleFiles(method.filePath);
-        const local = candidates.filter(n => n.filePath === method.filePath);
-        const reachable = candidates.filter(n => visible.has(n.filePath));
-        const matches = local.length ? local : reachable.length ? reachable : candidates;
-        if (matches.length > 1) ambiguity(`Cannot identify the class for ${method.qualifiedName}.`, matches);
-        const match = matches[0];
+        const scope = cppMethodScope(method);
+        if (!scope) continue;
+        if (!scopes.has(scope) && ![...scopes].some(name => name.endsWith(`::${scope}`))) continue;
+        const match = await resolver.resolve(method, scopes);
         if (match && (match.id === node.id || cg.getAncestors(match.id).some(n => n.id === node.id))) members.push(method);
     }
     return assemble(cg, members);
@@ -177,7 +138,7 @@ async function cppContent(cg, node) {
 /** No persistent association cache: each class query scans the current SDK index. */
 export async function getClassContent(cg, projectRoot, node) {
     if (!node.qualifiedName || !TYPE_KINDS.includes(node.kind)) return null;
-    if (node.language === 'cpp') return cppContent(cg, node);
+    if (node.language === 'cpp') return cppContent(cg, projectRoot, node);
     if (node.language === 'csharp') return csharpContent(cg, projectRoot, node);
     return null;
 }

@@ -1,0 +1,390 @@
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/index.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/index.js
+--- a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/index.js
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/index.js
+@@ -1049,6 +1049,18 @@
+         }, ref);
+     }
+     resolveOneInner(ref) {
++        // C# extraction retains explicit type arguments in invocation names.
++        // Normalize only balanced generic suffixes, keeping the receiver intact.
++        if (ref.language === 'csharp' && ref.referenceKind === 'calls' && ref.referenceName.includes('<')) {
++            const invocation = require('./csharp-generic-call').normalizeCsharpGenericCall(ref.referenceName);
++            if (invocation) {
++                const resolved = this.resolveOneInner({ ...ref, referenceName: invocation.name });
++                if (!resolved) return null;
++                const target = this.nodeById(resolved.targetNodeId);
++                if (!require('./csharp-generic-call').matchesGenericArity(target, invocation.arity, this.context)) return null;
++                return { ...resolved, original: ref };
++            }
++        }
+         // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
+         // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
+         if ((0, cpp_constructor_1.isCppConstructorRef)(ref))
+@@ -2272,6 +2284,8 @@
+      * serve; anything else stays a silent miss rather than a wrong edge.
+      */
+     isPythonProjectModule(ref, receiver) {
++        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, this.context);
++        if (dynamicModule && (0, import_resolver_1.findPythonModuleFile)(dynamicModule, this.context, ref.filePath)) return true;
+         for (const imp of this.context.getImportMappings(ref.filePath, ref.language)) {
+             if (imp.localName !== receiver)
+                 continue;
+@@ -2284,7 +2298,9 @@
+                 : imp.source.endsWith('.')
+                     ? `${imp.source}${imp.exportedName}`
+                     : `${imp.source}.${imp.exportedName}`;
+-            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context)) {
++            // Absolute Python module paths need the same fallback as member resolution.
++            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context)
++                || (0, import_resolver_1.findPythonModuleFile)(specifier, this.context, ref.filePath)) {
+                 return true;
+             }
+         }
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/import-resolver.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/import-resolver.js
+--- a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/import-resolver.js
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/import-resolver.js
+@@ -41,6 +41,7 @@
+ exports.isNixPathImportRef = isNixPathImportRef;
+ exports.clearImportResolverMemos = clearImportResolverMemos;
+ exports.resolveImportPath = resolveImportPath;
++exports.findPythonModuleFile = findPythonModuleFile;
+ exports.isExternalImport = isExternalImport;
+ exports.clearCppIncludeDirCache = clearCppIncludeDirCache;
+ exports.loadCppIncludeDirs = loadCppIncludeDirs;
+@@ -1697,6 +1698,10 @@
+     // submodule (a file), not a symbol, so the generic symbol lookup below would
+     // search the *package* for `certs` instead of looking inside the module.
+     if (ref.language === 'python') {
++        const receiver = ref.referenceName.split('.')[0];
++        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, context);
++        const dynamicResult = dynamicModule ? resolvePythonModuleMember(ref, [{ localName: receiver, source: dynamicModule, isNamespace: true }], context) : null;
++        if (dynamicResult) return dynamicResult;
+         const pyResult = resolvePythonModuleMember(ref, imports, context);
+         if (pyResult)
+             return pyResult;
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/tree-sitter.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/tree-sitter.js
+--- a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/tree-sitter.js
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/tree-sitter.js
+@@ -1056,6 +1056,7 @@
+         if (!this.extractor)
+             return;
+         const nodeType = node.type;
++        this.extractJavaLegacyYield(node);
+         let skipChildren = false;
+         // Language-specific custom visitor hook
+         if (this.extractor.visitNode) {
+@@ -1501,6 +1502,15 @@
+                 endLine = body.endPosition.row + 1;
+             }
+         }
++        // C++ template parameters belong to the enclosing template declaration,
++        // not the class/struct specifier. Expand only the type's source range;
++        // keep the original syntax node for identity, member traversal and scopes.
++        let sourceNode = node;
++        if (this.language === 'cpp' && (kind === 'class' || kind === 'struct')) {
++            while (sourceNode.parent?.type === 'template_declaration') {
++                sourceNode = sourceNode.parent;
++            }
++        }
+         const newNode = {
+             id,
+             kind,
+@@ -1508,10 +1518,10 @@
+             qualifiedName: this.buildQualifiedName(name),
+             filePath: this.filePath,
+             language: this.language,
+-            startLine: node.startPosition.row + 1,
+-            endLine,
+-            startColumn: node.startPosition.column,
+-            endColumn: node.endPosition.column,
++            startLine: sourceNode.startPosition.row + 1,
++            endLine: Math.max(endLine, sourceNode.endPosition.row + 1),
++            startColumn: sourceNode.startPosition.column,
++            endColumn: sourceNode.endPosition.column,
+             updatedAt: Date.now(),
+             ...extra,
+         };
+@@ -4076,6 +4086,24 @@
+         this.unresolvedReferences.push({
+             fromNodeId: callerId,
+             referenceName: receiver && receiver !== 'this' && receiver !== 'super' ? `${receiver}.${name}` : name,
++            referenceKind: 'calls',
++            line: node.startPosition.row + 1,
++            column: node.startPosition.column,
++        });
++    }
++    extractJavaLegacyYield(node) {
++        if (this.language !== 'java' || node.type !== 'yield_statement') return;
++        if (!/^yield\s*\([\s\S]*\)\s*;$/.test((0, tree_sitter_helpers_1.getNodeText)(node, this.source))) return;
++        // A switch expression owns yield statements until a new callable scope.
++        for (let parent = node.parent; parent; parent = parent.parent) {
++            if (parent.type === 'switch_expression' || parent.type === 'switch_statement') return;
++            if (['method_declaration', 'constructor_declaration', 'lambda_expression'].includes(parent.type)) break;
++        }
++        const callerId = this.nodeStack[this.nodeStack.length - 1];
++        if (!callerId) return;
++        this.unresolvedReferences.push({
++            fromNodeId: callerId,
++            referenceName: 'yield',
+             referenceKind: 'calls',
+             line: node.startPosition.row + 1,
+             column: node.startPosition.column,
+@@ -5581,7 +5609,7 @@
+                 const child = n.namedChild(i);
+                 if (!child)
+                     continue;
+-                if (child.type === 'call_expression') {
++                if (child.type === 'call_expression' || (this.language === 'python' && child.type === 'call')) {
+                     const fn = (0, tree_sitter_helpers_1.getChildByField)(child, 'function') ?? child.namedChild(0);
+                     if (fn)
+                         target = fn;
+@@ -5590,6 +5618,7 @@
+                 }
+                 if (child.type === 'identifier' ||
+                     child.type === 'member_expression' ||
++                    (this.language === 'python' && child.type === 'attribute') ||
+                     child.type === 'scoped_identifier' ||
+                     child.type === 'navigation_expression' ||
+                     child.type === 'user_type' || // swift attribute → user_type (`@Argument`)
+@@ -5605,7 +5634,7 @@
+             if (lt > 0)
+                 name = name.slice(0, lt);
+             const lastDot = Math.max(name.lastIndexOf('.'), name.lastIndexOf('::'));
+-            if (lastDot >= 0)
++            if (lastDot >= 0 && this.language !== 'python')
+                 name = name.slice(lastDot + 1).replace(/^[:.]/, '');
+             name = name.trim();
+             if (!name)
+@@ -5933,6 +5962,7 @@
+             return;
+         const visitForCallsAndStructure = (node) => {
+             const nodeType = node.type;
++            this.extractJavaLegacyYield(node);
+             // A function-like macro defined inside a body is still a macro (#1838).
+             if ((this.language === 'c' || this.language === 'cpp') && nodeType === 'preproc_function_def') {
+                 this.visitNode(node);
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/kernel/index.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/kernel/index.js
+--- a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/kernel/index.js
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/extraction/kernel/index.js
+@@ -183,7 +183,11 @@
+  * languages keep the decoded path).
+  */
+ function tryKernelExtractRaw(filePath, source, language) {
+-    if (!kernelRoutes(language) || POST_PASSES[language])
++    // Template type ranges are fixed in the WASM extractor; defer these files.
++    if (!kernelRoutes(language) || POST_PASSES[language]
++        || (language === 'cpp' && /\btemplate\b/.test(source))
++        || (language === 'python' && /^[ \t]*@/m.test(source))
++        || (language === 'java' && /\byield\b/.test(source)))
+         return null;
+     const kernel = (0, loader_1.getKernel)();
+     if (!kernel)
+@@ -248,7 +252,11 @@
+  * only that file's speedup.
+  */
+ function tryKernelExtract(filePath, source, language) {
+-    if (!kernelRoutes(language))
++    // Template type ranges are fixed in the WASM extractor; defer these files.
++    if (!kernelRoutes(language)
++        || (language === 'cpp' && /\btemplate\b/.test(source))
++        || (language === 'python' && /^[ \t]*@/m.test(source))
++        || (language === 'java' && /\byield\b/.test(source)))
+         return null;
+     const kernel = (0, loader_1.getKernel)();
+     if (!kernel)
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/name-matcher.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/name-matcher.js
+--- a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/name-matcher.js
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/name-matcher.js
+@@ -2712,6 +2712,15 @@
+     memo.set(dir, modules);
+     return modules;
+ }
++function findPythonFixture(receiver, ref, context, requireDecorator = false) {
++    const fixtures = context.getNodesByName(receiver)
++        .filter((n) => n.kind === 'function' && n.language === 'python' && isFixtureInReach(n, ref.filePath, context)
++            && (!requireDecorator || isDecoratedFixture(n, context)))
++        .sort((a, b) => (a.filePath === ref.filePath ? -1 : 0) - (b.filePath === ref.filePath ? -1 : 0) || b.filePath.length - a.filePath.length);
++    return fixtures[0];
++}
++
++exports.findPythonFixture = findPythonFixture;
+ const PY_FIXTURE_TYPES = new WeakMap();
+ /**
+  * The class a pytest fixture returns, for a test parameter of its name — the
+@@ -2737,10 +2746,7 @@
+     const signature = caller && (caller.kind === 'function' || caller.kind === 'method')
+         ? lines.slice(caller.startLine - 1, caller.startLine + 4).join(' ').split(/\)\s*(?:->[^:]*)?:/)[0] ?? '' : '';
+     if (new RegExp(`[(,]\\s*${receiver}\\s*(?:[:=,)]|$)`).test(signature)) {
+-        const fixtures = context.getNodesByName(receiver)
+-            .filter((n) => n.kind === 'function' && n.language === 'python' && isFixtureInReach(n, ref.filePath, context))
+-            .sort((a, b) => (a.filePath === ref.filePath ? -1 : 0) - (b.filePath === ref.filePath ? -1 : 0) || b.filePath.length - a.filePath.length);
+-        const fixture = fixtures[0];
++        const fixture = findPythonFixture(receiver, ref, context);
+         if (fixture) {
+             const body = (context.getFileLines?.(fixture.filePath) ?? context.readFile(fixture.filePath)?.split(/\r?\n/) ?? [])
+                 .slice(fixture.startLine, fixture.endLine).join('\n');
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/python-dynamic-module.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/python-dynamic-module.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/python-dynamic-module.js
+@@ -0,0 +1,115 @@
++"use strict";
++// Conservative source-based binding analysis, matching the SDK's receiver inference.
++// Only straight-line, literal imports are inferred. No Python code is executed.
++exports.pythonDynamicModule = pythonDynamicModule;
++function pythonDynamicModule(ref, receiver, context) {
++    const caller = context.getNodeById?.(ref.fromNodeId);
++    return scanBindings(ref, receiver, context, caller, (parameter) => {
++        if (parameter !== receiver || !/^test_/.test(caller.name)) return null;
++        const fixture = require('./name-matcher').findPythonFixture(receiver, ref, context, true);
++        if (!fixture) return null;
++        const specifier = scanBindings({
++            filePath: fixture.filePath, line: fixture.endLine, column: Infinity
++        }, receiver, context, fixture, null, true);
++        return specifier ? { specifier } : null;
++    });
++}
++function scanBindings(ref, receiver, context, caller, parameterBinding, readReturn = false) {
++    const source = context.readFile(ref.filePath);
++    if (!source || /'''|"""|\\\r?\n/.test(source)) return null;
++    if (!caller || !['function', 'method', 'file'].includes(caller.kind)) return null;
++    const lines = source.split(/\r?\n/);
++    const bindings = new Map();
++    const moduleExpression = (expression) => {
++        const text = expression.trim();
++        const alias = /^(\w+)\s*(?:#.*)?$/.exec(text);
++        if (alias) return bindings.get(alias[1]) || null;
++        const match = /^([\w.]+)\(\s*(['"])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\2\s*\)\s*(?:#.*)?$/.exec(text);
++        if (!match) return null;
++        const [, fn, , specifier] = match;
++        const parts = fn.split('.');
++        const isLoader = parts.length === 2 && parts[1] === 'import_module'
++            ? bindings.get(parts[0])?.loader === 'module'
++            : parts.length === 1 && bindings.get(fn)?.loader === 'function';
++        return isLoader ? { specifier } : null;
++    };
++    const parse = (line) => {
++        const text = line.trim();
++        if (!text || text.startsWith('#')) return true;
++        let m;
++        if ((m = /^import\s+importlib(?:\s+as\s+(\w+))?\s*(?:#.*)?$/.exec(text))) {
++            bindings.set(m[1] || 'importlib', { loader: 'module' }); return true;
++        }
++        if ((m = /^from\s+importlib\s+import\s+import_module(?:\s+as\s+(\w+))?\s*(?:#.*)?$/.exec(text))) {
++            bindings.set(m[1] || 'import_module', { loader: 'function' }); return true;
++        }
++        if ((m = /^(\w+)\s*=\s*(.*)$/.exec(text))) {
++            bindings.set(m[1], moduleExpression(m[2]));
++            return true;
++        }
++        if ((m = /^(\w+)\s*(?::[^=]+)?(?:=|\+=|-=|\*=|\/=)/.exec(text))) {
++            bindings.set(m[1], null); return true;
++        }
++        if ((m = /^del\s+(\w+)\s*$/.exec(text))) { bindings.set(m[1], null); return true; }
++        if ((m = /^import\s+\w+(?:\.\w+)*(?:\s+as\s+(\w+))?/.exec(text))) {
++            const binding = m[1] || /^import\s+(\w+)/.exec(text)[1];
++            bindings.set(binding, null); return true;
++        }
++        if ((m = /^from\s+[\w.]+\s+import\s+([\w, ]+)$/.exec(text))) {
++            for (const entry of m[1].split(',')) {
++                const parts = entry.trim().split(/\s+as\s+/);
++                if (!/^\w+$/.test(parts[0]) || (parts[1] && !/^\w+$/.test(parts[1]))) return false;
++                bindings.set(parts[1] || parts[0], null);
++            }
++            return true;
++        }
++        // Unknown compound statements/import syntax cannot establish a safe binding.
++        if (/^(?:from|if|elif|else|for|while|try|except|finally|with|match|case|global|nonlocal|class|def|async)\b/.test(text)
++            || /[;]|:=/.test(text)) return false;
++        if (/(?:=|\bdel\b)/.test(text)) return false;
++        return true;
++    };
++    // Ignore bodies of other definitions; top-level compound flow is deliberately unsupported.
++    const start = caller.kind === 'file' ? ref.line : caller.startLine;
++    for (let i = 0; i < start - 1; i++) {
++        const line = lines[i];
++        if (/^\s|^#|^@|^$/.test(line)) continue;
++        if (/^(?:async\s+)?def\s|^class\s/.test(line)) {
++            const name = /^(?:async\s+)?(?:def|class)\s+(\w+)/.exec(line)?.[1];
++            if (name) bindings.set(name, null);
++            continue;
++        }
++        if (!parse(line)) return null;
++    }
++    if (caller.kind !== 'file') {
++        // Nested definitions/closures need a separate lexical-environment analysis.
++        const declaration = lines[caller.startLine - 1] || '';
++        if (/^\s/.test(declaration) || !/^def\s+\w+\([^)]*\)\s*(?:->[^:]+)?\s*:\s*$/.test(declaration)) return null;
++        const parameters = declaration.slice(declaration.indexOf('(') + 1, declaration.lastIndexOf(')'));
++        for (const parameter of parameters.split(',')) {
++            const name = /^\s*\*{0,2}(\w+)/.exec(parameter)?.[1];
++            if (name) bindings.set(name, parameterBinding?.(name) ?? null);
++        }
++        let indentation = null;
++        let returnedModule = null;
++        for (let i = caller.startLine; i < ref.line; i++) {
++            let line = lines[i] || '';
++            if (i === ref.line - 1) line = line.slice(0, ref.column);
++            if (!line.trim() || line.trimStart().startsWith('#')) continue;
++            const indent = /^\s*/.exec(line)[0].length;
++            indentation ??= indent;
++            if (indent !== indentation) return null;
++            const returned = readReturn && /^\s*(return|yield)\s+(.+)$/.exec(line);
++            if (returned) {
++                if (returnedModule) return null;
++                returnedModule = moduleExpression(returned[2])?.specifier;
++                if (!returnedModule) return null;
++                if (returned[1] === 'return') return returnedModule;
++                continue;
++            }
++            if (!parse(line)) return null;
++        }
++        if (readReturn) return returnedModule;
++    }
++    return bindings.get(receiver)?.specifier || null;
++}
+diff --git a/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/csharp-generic-call.js b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/csharp-generic-call.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-linux-arm64/lib/dist/resolution/csharp-generic-call.js
+@@ -0,0 +1,40 @@
++"use strict";
++exports.normalizeCsharpGenericCall = normalizeCsharpGenericCall;
++exports.matchesGenericArity = matchesGenericArity;
++
++function normalizeCsharpGenericCall(name) {
++    // Preserve qualification; never reduce Foo.Bar<T> to an unqualified Bar.
++    let depth = 0;
++    let arity = 1;
++    let start = -1;
++    let normalized = '';
++    for (let i = 0; i < name.length; i++) {
++        const char = name[i];
++        if (char === '<') {
++            if (depth++ === 0) { start = i; arity = 1; }
++        } else if (char === '>') {
++            if (--depth < 0) return null;
++            if (depth === 0 && i !== name.length - 1) return null; // generic receivers need separate type inference
++        } else if (depth === 0) {
++            normalized += char;
++        } else if (char === ',' && depth === 1) {
++            arity++;
++        }
++    }
++    if (depth !== 0 || start < 1 || !name.endsWith('>')) return null;
++    if (!/^(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*$/.test(normalized)) return null;
++    return { name: normalized, arity };
++}
++
++function matchesGenericArity(target, arity, context) {
++    if (!target || target.language !== 'csharp' || !['method', 'function'].includes(target.kind)) return false;
++    const lines = context.getFileLines?.(target.filePath) ?? context.readFile(target.filePath)?.split(/\r?\n/);
++    if (!lines) return false;
++    const selected = lines.slice(target.startLine - 1, target.endLine);
++    if (Number.isInteger(target.endColumn)) selected[selected.length - 1] = selected.at(-1).slice(0, target.endColumn);
++    if (Number.isInteger(target.startColumn)) selected[0] = selected[0].slice(target.startColumn);
++    const source = selected.join('\n');
++    const escaped = target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++    const match = new RegExp('\\b' + escaped + '\\s*<([^<>]+)>\\s*\\(').exec(source);
++    return !!match && match[1].split(',').length === arity;
++}

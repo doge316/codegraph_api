@@ -22,7 +22,11 @@ export interface CallResult {
     entry: NodeKey;
     /** Direct callees only (functions/methods), excluding entry; each appears once. */
     functions: NodeKey[];
-    /** Direct calls edges, including self-recursive calls. */
+    /** Resolved decorators applied to entry (functions or types), excluding decorators of callees. */
+    decorators: NodeKey[];
+    /** Types directly instantiated by entry, deduplicated; no recursive expansion. */
+    instantiates: NodeKey[];
+    /** Direct calls, decorates and instantiates edges, including self-recursive calls. */
     edges: Edge[];
 }
 

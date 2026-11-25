@@ -36,7 +36,9 @@ export class DependencyCache {
 
     async #load(cg) {
         try {
-            this.#graph = new DependencyGraph(JSON.parse(await fs.readFile(this.filePath, 'utf8')));
+            const snapshot = JSON.parse(await fs.readFile(this.filePath, 'utf8'));
+            if (snapshot.decoratorRelationsVersion !== 1) throw new Error('Decorator relations cache needs rebuilding.');
+            this.#graph = new DependencyGraph(snapshot);
             return this.#graph;
         } catch (error) {
             // Cache format/JSON errors and absence rebuild; actual IO permission failures propagate.

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getClassContent } from './class-content.js';
+import { createCppOwnerResolver } from './cpp-owner.js';
 
 function apiError(code, message) {
     const error = new Error(message);
@@ -37,13 +38,16 @@ function compareNodes(left, right) {
         || left.id.localeCompare(right.id);
 }
 
-export function getLocation(cg, node) {
+export async function getLocation(cg, node, projectRoot) {
     if (!isFunction(node)) {
         throw apiError('INVALID_SELECTOR', 'Location queries accept functions or methods.');
     }
-    const container = cg.getAncestors(node.id).find((ancestor) =>
+    let container = cg.getAncestors(node.id).find((ancestor) =>
         ancestor.kind === 'class' || ancestor.kind === 'struct' || ancestor.kind === 'interface'
     ) || null;
+    if (!container && node.language === 'cpp' && node.kind === 'method') {
+        container = await createCppOwnerResolver(cg, projectRoot).resolve(node);
+    }
     return { key: toKey(node), filePath: node.filePath, container: container ? toKey(container) : null };
 }
 

@@ -142,7 +142,7 @@ export class CodeGraphRepository {
     }
 
     async getLocation(key) {
-        return this.withGraph(async (cg) => getLocation(cg, await this.#nodeCache.findNode(key, cg)), true);
+        return this.withGraph(async (cg) => getLocation(cg, await this.#nodeCache.findNode(key, cg), this.projectRoot), true);
     }
 
     async getDependencies(level, input) {

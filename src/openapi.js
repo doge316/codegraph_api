@@ -54,7 +54,7 @@ export const apiDocumentation = {
             filesChecked: integer, filesAdded: integer, filesModified: integer,
             filesRemoved: integer, nodesUpdated: integer, durationMs: { type: 'number' }
         }),
-        CallResult: object({ entry: ref('NodeKey'), functions: array(ref('NodeKey')), edges: array(ref('Edge')) }),
+        CallResult: object({ entry: ref('NodeKey'), functions: array(ref('NodeKey')), decorators: array(ref('NodeKey')), instantiates: array(ref('NodeKey')), edges: array(ref('Edge')) }),
         ContentResult: object({
             node: nullable(ref('Node')),
             filePath: { type: 'string', description: '输入节点所在文件；合并类型源码可能还来自其他文件' },
