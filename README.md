@@ -40,6 +40,7 @@ npm start
 | `/getAllFunctions` | `{ "projectRoot": "/path/to/repo" }` |
 | `/getCallees` | `{ "projectRoot": "/path/to/repo", "key": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
 | `/getContent` | `{ "projectRoot": "/path/to/repo", "input": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
+| `/getTypeContext` | `{ "projectRoot": "/path/to/repo", "key": { "name": "Worker", "filePath": "src/worker.py", "startLine": 1 } }` |
 | `/getLocation` | `{ "projectRoot": "/path/to/repo", "key": { "name": "run", "filePath": "src/worker.py", "startLine": 8 } }` |
 | `/getDependencies` | `{ "projectRoot": "/path/to/repo", "level": "class", "input": { "name": "Worker", "filePath": "src/worker.py", "startLine": 1 } }` |
 
@@ -116,7 +117,7 @@ file_dependencies = call(
 )
 ```
 
-返回 `{ entry, dependencies }`，dependencies 只列唯一目标，不返回关系种类或数量。class 层聚合 `calls`、`extends`、`implements`、`instantiates`，将成员间关系提升到最近所属的 class、struct 或 interface，并排除自身依赖。file 层按文件路径聚合上述符号关系，并包含 `imports`，排除同文件关系。class 目标是三元 key；file 目标是 `{ kind: "file", filePath }`。结果只表示 SDK 索引中可解析的直接关系，不推导传递依赖。
+返回 `{ entry, dependencies }`，dependencies 只列唯一目标，不返回关系种类或数量。class 层聚合 `calls`、`extends`、`implements`、`instantiates`、`references`、`decorates`，将成员间关系提升到最近所属的 class、struct 或 interface，并排除自身依赖。file 层按文件路径聚合上述符号关系，并包含 `imports`，排除同文件关系。class 目标是三元 key；file 目标是 `{ kind: "file", filePath }`。结果只表示 SDK 索引中可解析的直接关系，不推导传递依赖。
 
 ## 直接使用 JavaScript
 
@@ -236,7 +237,7 @@ const methodContent = await repository.getContent({
 const fileContent = await repository.getContent({ kind: 'file', filePath: 'service.py' });
 ```
 
-符号查询传入 `{ name, filePath, startLine }`，行号按实际索引位置填写；不需要先获得节点或 ID。整个文件查询传 `{ kind: 'file', filePath }`。`getAllFunctions()` 返回的 key 可以直接传入。
+符号查询传入 `{ name, filePath, startLine }`，行号按实际索引位置填写；遇到同名、同文件、同行冲突时，须保留查询结果中的 `symbolId`，或从 `AMBIGUOUS_NODE` 的候选节点 ID 获取该标识。整个文件查询传 `{ kind: 'file', filePath }`。`getAllFunctions()` 返回的 key 可以直接传入。
 
 返回结构：
 
@@ -264,7 +265,7 @@ const fileContent = await repository.getContent({ kind: 'file', filePath: 'servi
 const functions = await repository.getAllFunctions();
 ```
 
-返回 `NodeKey[]`，合并 `cg.getNodesByKind('function')` 和 `cg.getNodesByKind('method')`，按内部节点的文件、起始行和 ID 排序后，每项仅返回 `{ name, filePath, startLine }`。
+返回 `NodeKey[]`，合并 `cg.getNodesByKind('function')` 和 `cg.getNodesByKind('method')`，按内部节点的文件、起始行和 ID 排序后，每项返回 `{ name, filePath, startLine }`；同名、同文件、同行的不同符号额外返回 `symbolId` 用于消歧。
 
 这里的“全部”指数据库中的函数和方法节点，包含已入库测试函数；不包含作为其他节点类型表示的实体，也不绕过初始化时选择的语言范围。
 
@@ -277,9 +278,9 @@ const location = await repository.getLocation({
 // location = { key, filePath, container }
 ```
 
-`key` 是匹配的函数或方法的三元 key，`filePath` 是它在仓库中的相对路径。`container` 是 SDK 包含关系中最近的 class、struct 或 interface 的三元 key，未找到时为 `null`。文件级普通函数通常返回 `null`；嵌套类的方法返回最近的所属类，方法内的嵌套函数沿祖先关系查找最近的所属类型。查询表示源码定义归属，不包含继承或调用关系。
+`key` 是匹配的函数或方法的三元 key，`filePath` 是它在仓库中的相对路径。`container` 是最近所属 class、struct 或 interface 的三元 key，优先使用 SDK 包含关系；C++ 类外方法缺少该关系时，结合限定名、实现文件中的 `using namespace` 和头文件可见性解析所属类。未找到时为 `null`。文件级普通函数通常返回 `null`；嵌套类的方法返回最近的所属类，方法内的嵌套函数沿祖先关系查找最近的所属类型。查询表示源码定义归属，不包含继承或调用关系。
 
-先复用现有内存索引的 `findNode(key)`，再通过 `cg.getAncestors(node.id)` 查询归属，不新增缓存格式或名称索引。SDK 缺少包含关系时也可能返回 `null`，不能据此断言源码中没有所属类型。key 无效或匹配到非函数/方法时抛 `INVALID_SELECTOR`；没有匹配抛 `NODE_NOT_FOUND`；多个匹配抛 `AMBIGUOUS_NODE` 并提供 `error.candidates`。
+先复用现有内存索引的 `findNode(key)`，再通过 `cg.getAncestors(node.id)` 查询归属；C++ 方法必要时使用与 `getContent` 相同的归属解析。解析仅使用查询期间的缓存，不改变持久化缓存格式。解析未覆盖的情况仍可能返回 `null`，不能据此断言源码中没有所属类型。类归属有多个候选时同样抛 `AMBIGUOUS_NODE`。key 无效或匹配到非函数/方法时抛 `INVALID_SELECTOR`；没有匹配抛 `NODE_NOT_FOUND`；多个匹配抛 `AMBIGUOUS_NODE` 并提供 `error.candidates`。
 
 ## 节点 key、缓存与错误
 
@@ -334,3 +335,20 @@ const location = await repository.getLocation({
 | `src/class-content.js`        | C++ 类外实现与 C# partial 源码的全局查找和合并 |
 
 业务方法都在 `CodeGraphRepository` 中。调用方通过 `createRepository()` 工厂获得实例。缓存模块仅供内部使用；没有读取或改写 CodeGraph 的内部 SQL 表。
+
+Python 装饰器：`getCallees(key)` 的 `decorators` 返回应用于入口本身的已解析装饰器 key（函数或类型），`edges` 保留 `decorates` 边。`functions` 仍只返回直接调用的函数／方法，不递归展开被调用函数的装饰器。更新 SDK 补丁后，已有项目需重新初始化索引。
+
+`getCallees(key)` 的 `instantiates: NodeKey[]` 返回入口直接实例化的已索引类型（去重排序），`edges` 同时保留 SDK 原生 instantiates 边。`functions` 仍仅含函数/方法，且不递归展开实例化类型的构造函数、成员或基类。字段可为空；SDK 未解析的实例化不补猜。已有依赖图缓存本就收录 instantiates，重启服务即可使用，不需要重建索引。
+
+## 类型上下文与定位层配套
+
+`getTypeContext(key)` 接受 class/struct/interface，返回 `members`（直接成员）、`initializers`（SDK 记录在类型节点上的直接调用、实例化和装饰器表达式）、`bases`（只沿 extends/implements 向上的基类）、原生 `edges` 及 `unresolved`。Python 未解析动态基类另以 `bindings` 提供可见变量定义证据；不生成虚构继承边，不把类型全部成员当成已调用。
+
+`getContent` 还可读取 variable/constant/type_alias，供调用方保留动态类型绑定的定义。C++ GoogleTest 宏函数额外提供可选 `testIdentity`（suite、name、displayName），原符号名称和 key 保持 SDK 含义。
+
+定位层必须消费 `decorators`、`instantiates` 及类型上下文，才能使用这些关系。配套改动及应用方法见 [integration/README.md](integration/README.md)。验证范围和剩余限制见 [本轮验收报告](ALL_ISSUES_REPORT.md)。
+
+
+问题5、6补充：`getDependencies('class', key)` 现将 Python 未解析基类名称所引用的可确认变量定义加入 `dependencies`，并用可选 `bindings: [{ key, reference }]` 标注来源。条件分支的多处定义分别返回，不猜哪个分支会执行，不伪造 class 或 extends。依赖目标因此可以是 variable/constant/type_alias，可直接 getContent；文件依赖亦包含跨文件绑定。旧依赖缓存自动重建。
+
+`getAllFunctions()` 的 GoogleTest 项现直接包含 `testIdentity: { framework, macro, suite, name, displayName }`，例如 `PublicSlapLikeTest.Works`；`name` 继续保持 SDK 符号名以保证 key 可回查。普通函数不增加该字段。使用者可直接显示 testIdentity.displayName，无须读取宏源码。

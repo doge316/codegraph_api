@@ -1,8 +1,10 @@
+import { createKeyMapper } from './symbol-key.js';
+import { pythonSourceBindings } from './python-source-binding.js';
 import codegraph from '@colbymchenry/codegraph';
 
 const TYPES = new Set(['class', 'struct', 'interface']);
 const FUNCTIONS = new Set(['function', 'method']);
-const CLASS_RELATIONS = new Set(['calls', 'extends', 'implements', 'instantiates']);
+const CLASS_RELATIONS = new Set(['calls', 'extends', 'implements', 'instantiates', 'references', 'decorates']);
 const RELATIONS = new Set([...CLASS_RELATIONS, 'imports', 'contains', 'decorates']);
 const toKey = n => ({ name: n.name, filePath: n.filePath, startLine: n.startLine });
 const compare = (a, b) => a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine || a.id.localeCompare(b.id);
@@ -70,19 +72,29 @@ function aggregate(nodes, edges) {
 /** A read-only snapshot of SDK relationships and their precomputed class/file projections. */
 export class DependencyGraph {
     #snapshot;
+    #key;
     #nodes;
     #calls = new Map();
     #decorators = new Map();
     #instantiates = new Map();
     #classes = new Map();
     #files = new Map();
+    #baseBindings = new Map();
 
     static build(cg) {
         // Include all SDK node kinds: import/field/parameter nodes can carry dependencies too.
         const nodes = [...new Map(codegraph.NODE_KINDS.flatMap(kind => cg.getNodesByKind(kind))
             .map(n => [n.id, { id: n.id, kind: n.kind, name: n.name, filePath: n.filePath, startLine: n.startLine }])).values()];
         const edges = cg.getOutgoingEdgesFrom(nodes.map(n => n.id), [...RELATIONS]);
-        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, nodes, edges, ...aggregate(nodes, edges) });
+        const baseBindings = [];
+        if (typeof cg.getUnresolvedReferencesFrom === 'function') {
+            for (const node of cg.getNodesByKind('class').filter(n => n.language === 'python')) {
+                for (const reference of cg.getUnresolvedReferencesFrom(node.id).filter(r => ['extends', 'implements'].includes(r.referenceKind))) {
+                    for (const target of pythonSourceBindings(cg, node, reference)) baseBindings.push({ source: node.id, target: target.id, reference });
+                }
+            }
+        }
+        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, semanticRelationsVersion: 3, nodes, edges, baseBindings, ...aggregate(nodes, edges) });
     }
 
     constructor(snapshot) {
@@ -95,6 +107,7 @@ export class DependencyGraph {
                 || typeof node.filePath !== 'string' || !Number.isInteger(node.startLine)) invalid();
             this.#nodes.set(node.id, node);
         }
+        this.#key = createKeyMapper(snapshot.nodes);
         snapshot.edges.forEach((edge, index) => {
             if (!edge || typeof edge.source !== 'string' || typeof edge.target !== 'string' || !RELATIONS.has(edge.kind)) invalid();
             if (edge.kind === 'calls') append(this.#calls, edge.source, index);
@@ -122,6 +135,15 @@ export class DependencyGraph {
         };
         validatePairs(snapshot.classDependencies, this.#classes, true);
         validatePairs(snapshot.fileDependencies, this.#files, false);
+        for (const binding of snapshot.baseBindings || []) {
+            if (!TYPES.has(this.#nodes.get(binding.source)?.kind)
+                || !['variable', 'constant', 'type_alias'].includes(this.#nodes.get(binding.target)?.kind)
+                || !['extends', 'implements'].includes(binding.reference?.referenceKind)) invalid();
+            append(this.#baseBindings, binding.source, binding);
+            const source = this.#nodes.get(binding.source);
+            const target = this.#nodes.get(binding.target);
+            if (source.filePath !== target.filePath) append(this.#files, source.filePath, target.filePath);
+        }
         this.#snapshot = snapshot;
     }
 
@@ -148,10 +170,10 @@ export class DependencyGraph {
             if (target && TYPES.has(target.kind)) instantiatedTypes.set(target.id, target);
         }
         return {
-            entry: toKey(node),
-            instantiates: [...instantiatedTypes.values()].sort(compare).map(toKey),
-            decorators: [...decorators.values()].sort(compare).map(toKey),
-            functions: [...functions.values()].sort(compare).map(toKey),
+            entry: this.#key(node),
+            instantiates: [...instantiatedTypes.values()].sort(compare).map(this.#key),
+            decorators: [...decorators.values()].sort(compare).map(this.#key),
+            functions: [...functions.values()].sort(compare).map(this.#key),
             // Do not let a caller mutate the in-memory graph through returned SDK edge objects.
             edges: structuredClone([...edges, ...decoratorEdges, ...instantiationEdges])
         };
@@ -161,13 +183,16 @@ export class DependencyGraph {
         if (!['class', 'file'].includes(level)) throw selectorError('level must be class or file.');
         if (level === 'class') {
             if (!TYPES.has(entry?.kind)) throw selectorError('Class dependency queries require a class, struct, or interface key.');
-            return { entry: toKey(entry), dependencies: (this.#classes.get(entry.id) || [])
-                .map(id => this.#nodes.get(id)).sort(compare).map(toKey) };
+            const bindings = this.#baseBindings.get(entry.id) || [];
+            const targets = new Set([...(this.#classes.get(entry.id) || []), ...bindings.map(b => b.target)]);
+            return { entry: this.#key(entry), dependencies: [...targets]
+                .map(id => this.#nodes.get(id)).sort(compare).map(this.#key),
+                ...(bindings.length ? { bindings: bindings.map(b => ({ key: this.#key(this.#nodes.get(b.target)), reference: structuredClone(b.reference) })) } : {}) };
         }
         if (entry?.kind !== 'file') throw selectorError('File dependency queries require a file selector.');
         return {
             entry: { kind: 'file', filePath: entry.filePath },
-            dependencies: [...(this.#files.get(entry.filePath) || [])].sort()
+            dependencies: [...new Set(this.#files.get(entry.filePath) || [])].sort()
                 .map(filePath => ({ kind: 'file', filePath }))
         };
     }

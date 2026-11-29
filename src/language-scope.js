@@ -48,7 +48,14 @@ export async function collectLanguageFiles(projectRoot, languages, codegraph) {
             if (entry.isDirectory() && !SKIP_DIRECTORIES.has(entry.name)) {
                 pending.push(relativePath);
             } else if (entry.isFile()) {
-                const language = codegraph.detectLanguage(relativePath, undefined, overrides, projectRoot);
+                const extension = path.posix.extname(relativePath).toLowerCase();
+                // SDK .h classification is content-sensitive; passing only the
+                // path incorrectly excludes C++ classes from a cpp-only scope.
+                const headerSource = extension === '.h' && !Object.hasOwn(overrides, '.h')
+                    ? await fs.readFile(path.join(projectRoot, relativePath), 'utf8') : undefined;
+                const language = extension === '.hh' && !Object.hasOwn(overrides, '.hh')
+                    ? 'cpp'
+                    : codegraph.detectLanguage(relativePath, headerSource, overrides, projectRoot);
                 if (languages.includes(language)) {
                     selected.push(relativePath);
                 }

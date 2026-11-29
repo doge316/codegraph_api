@@ -3,7 +3,7 @@
 // cannot manufacture directives or alter lexical scope.
 const TOKENS = /(?:u8|u|U|L)?R"([^\s()\\]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*|^[ \t]*#[^\n]*(?:\\\n[^\n]*)*|::|[A-Za-z_]\w*|[^\s]/gm;
 
-export function cppUsingNamespaces(source, method) {
+function cppLexicalContext(source, method) {
     const lines = source.split('\n');
     const offset = lines.slice(0, method.startLine - 1).reduce((n, line) => n + line.length + 1, 0)
         + (method.startColumn || 0);
@@ -53,5 +53,14 @@ export function cppUsingNamespaces(source, method) {
     for (let i = 0; i <= namespaces.length; i++) {
         for (const name of namespaceImports.get(namespaces.slice(0, i).join('::')) || []) active.add(name);
     }
-    return [...active];
+    return { imports: [...active], namespaces };
+}
+
+export function cppUsingNamespaces(source, method) {
+    return cppLexicalContext(source, method).imports;
+}
+
+export function cppEnclosingNamespaces(source, method) {
+    const namespaces = cppLexicalContext(source, method).namespaces;
+    return namespaces.map((_, i) => namespaces.slice(0, namespaces.length - i).join('::'));
 }

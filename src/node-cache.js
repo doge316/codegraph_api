@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const SYMBOL_KINDS = ['function', 'method', 'class', 'struct', 'interface'];
+const SYMBOL_KINDS = ['function', 'method', 'class', 'struct', 'interface', 'variable', 'constant', 'type_alias'];
 
 function selectorError(code, message) {
     const error = new Error(message);
@@ -68,7 +68,7 @@ export class NodeCache {
         try {
             const nodes = loadSymbolNodes(cg);
             const index = buildIndex(nodes);
-            await fs.writeFile(temporaryPath, JSON.stringify({ version: 1, nodes }) + '\n');
+            await fs.writeFile(temporaryPath, JSON.stringify({ version: 1, sourceBindings: true, nodes }) + '\n');
             await fs.rename(temporaryPath, this.filePath);
             this.#index = index;
         } catch (error) {
@@ -83,7 +83,7 @@ export class NodeCache {
         let index;
         try {
             const cache = JSON.parse(await fs.readFile(this.filePath, 'utf8'));
-            if (cache.version !== 1) {
+            if (cache.version !== 1 || !cache.sourceBindings) {
                 throw new Error('Unsupported node cache version.');
             }
             index = buildIndex(cache.nodes);
@@ -105,7 +105,7 @@ export class NodeCache {
             }
             await this.#loading;
         }
-        const matches = this.#index.get(lookup) || [];
+        const matches = (this.#index.get(lookup) || []).filter(node => key.symbolId === undefined || node.id === key.symbolId);
         if (matches.length === 0) {
             throw selectorError('NODE_NOT_FOUND', 'No node matches the supplied key.');
         }
@@ -114,6 +114,6 @@ export class NodeCache {
             error.candidates = matches;
             throw error;
         }
-        return matches[0];
+        return key.symbolId ? { ...matches[0], symbolId: key.symbolId } : matches[0];
     }
 }

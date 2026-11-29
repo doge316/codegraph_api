@@ -10,6 +10,7 @@ const projectRoot = t.String({ minLength: 1, description: '服务所在机器上
 const nodeKey = t.Object({
     name: t.String({ minLength: 1, description: '索引中的符号名称', examples: ['run'] }),
     filePath: t.String({ minLength: 1, description: '相对于仓库根目录的文件路径', examples: ['src/worker.py'] }),
+    symbolId: t.Optional(t.String({ minLength: 1, description: '仅在名称、文件和行号无法区分时返回的消歧标识' })),
     startLine: t.Integer({ minimum: 1, description: '索引中的符号起始行号，从 1 开始', examples: [8] })
 });
 const rootBody = t.Object({ projectRoot });
@@ -67,7 +68,7 @@ export function createHttpApi() {
             }
             const repository = await manager.getRepository(body.projectRoot);
             return repository.initialize(body.options);
-        }, { detail: routeDocumentation('initialize', '初始化仓库', '仅用于尚未建库的仓库。索引完成后缓存五类符号节点，并构建函数、类、文件依赖图。', resultSchema.initialize, '仓库管理'), body: t.Object({
+        }, { detail: routeDocumentation('initialize', '初始化仓库', '仅用于尚未建库的仓库。索引完成后缓存可查询符号节点，并构建函数、类、文件依赖图。', resultSchema.initialize, '仓库管理'), body: t.Object({
             projectRoot,
             options: t.Optional(t.Object({ language: t.Optional(t.Union([
                 t.String({ minLength: 1 }),
@@ -79,10 +80,14 @@ export function createHttpApi() {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.sync();
         }, { body: rootBody, detail: routeDocumentation('sync', '同步代码索引', '沿用初始化语言策略更新索引、刷新节点缓存并全量重建依赖图。等待同步完成后再查询。', resultSchema.sync, '仓库管理') })
+        .post('/getTypeContext', async ({ body }) => {
+            const repository = await manager.getRepository(body.projectRoot);
+            return repository.getTypeContext(body.key);
+        }, { body: keyBody, detail: routeDocumentation('getTypeContext', '查询类型成员与基类', '复用 SDK 包含关系和类型层级，返回直接成员及沿 extends/implements 向上的基类。不将成员视为已调用函数。', resultSchema.getTypeContext) })
         .post('/getAllFunctions', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getAllFunctions();
-        }, { body: rootBody, detail: routeDocumentation('getAllFunctions', '获取所有函数和方法', '返回 function 和 method 的三元 key 数组，按内部节点的文件路径、起始行号和 ID 排序。返回值可直接用于后续查询。', resultSchema.getAllFunctions) })
+        }, { body: rootBody, detail: routeDocumentation('getAllFunctions', '获取所有函数和方法', '返回 function 和 method 的 key 数组（冲突符号包含 symbolId），按内部节点的文件路径、起始行号和 ID 排序。GoogleTest 项附 testIdentity（suite/name/displayName），不需读取宏源码。返回值可直接用于后续查询。', resultSchema.getAllFunctions) })
         .post('/getCallees', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getCallees(body.key);
@@ -90,7 +95,7 @@ export function createHttpApi() {
         .post('/getContent', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getContent(body.input);
-        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持五类符号的三元 key，或 { kind: "file", filePath }。C++ 类型会全局查找类外方法实现，C# partial 会查找匹配部分并合并到 source；node 和 filePath 保留输入位置。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
+        }, { detail: routeDocumentation('getContent', '获取符号或文件源码', 'input 支持函数、方法、类型、变量、常量和类型别名的 key，或 { kind: "file", filePath }。C++ 类型会全局查找类外方法实现，C# partial 会查找匹配部分并合并到 source；node 和 filePath 保留输入位置。完整文件没有对应 file 节点时 node 为 null。', resultSchema.getContent), body: t.Object({
             projectRoot,
             input: t.Union([nodeKey, t.Object({ kind: t.Literal('file'), filePath: t.String({ minLength: 1, description: '仓库内文件的相对路径', examples: ['src/worker.py'] }) })])
         }) })
@@ -105,5 +110,5 @@ export function createHttpApi() {
             projectRoot,
             level: t.Union([t.Literal('class'), t.Literal('file')], { description: '依赖聚合层级' }),
             input: t.Union([nodeKey, fileSelector])
-        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '从预构建依赖图查询直接依赖并按目标去重。class 仅按 SDK 包含关系聚合，支持 calls、extends、implements、instantiates；file 还包含 imports。class 目标和文件目标分别返回三元 key 与文件选择器。', resultSchema.getDependencies) });
+        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '从预构建依赖图查询直接依赖并按目标去重。class 仅按 SDK 包含关系聚合，支持 calls、extends、implements、instantiates、references、decorates；file 还包含 imports。Python 基类绑定定义也加入 dependencies，并以可选 bindings 标明原始引用；不冒充真实类型继承。class 目标和文件目标分别返回符号 key 与文件选择器。', resultSchema.getDependencies) });
 }

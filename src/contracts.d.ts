@@ -8,9 +8,22 @@ export interface FileSelector {
 
 /** Exact symbol lookup; paths are project-relative and lines are 1-indexed. */
 export interface NodeKey {
+    symbolId?: string;
     name: string;
     filePath: string;
     startLine: number;
+}
+
+export interface TestIdentity {
+    framework: 'googletest';
+    macro: string;
+    suite: string;
+    name: string;
+    displayName: string;
+}
+
+export interface FunctionEntry extends NodeKey {
+    testIdentity?: TestIdentity;
 }
 
 export interface InitializeOptions {
@@ -30,7 +43,18 @@ export interface CallResult {
     edges: Edge[];
 }
 
+export interface TypeContextResult {
+    key: NodeKey;
+    members: { key: NodeKey; node: Node }[];
+    initializers: { key: NodeKey; node: Node; edge: Edge }[];
+    bases: { key: NodeKey; node: Node }[];
+    bindings: { key: NodeKey; node: Node; reference: object }[];
+    unresolved: object[];
+    edges: Edge[];
+}
+
 export interface ContentResult {
+    testIdentity?: TestIdentity;
     node: Node | null;
     filePath: string;
     /** C++ types and C# partial types join indexed declarations/implementations; node/filePath still identify the input. */
@@ -47,6 +71,8 @@ export interface LocationResult {
 export interface DependencyResult<TEntry, TDependency> {
     entry: TEntry;
     dependencies: TDependency[];
+    /** Python base-name source definitions; these are dependencies, not resolved runtime classes. */
+    bindings?: { key: NodeKey; reference: object }[];
 }
 
 export declare class CodeGraphRepository {
@@ -60,7 +86,8 @@ export declare class CodeGraphRepository {
     /** Read a symbol or file; C++ type implementations and matching C# partial parts are assembled on each call. */
     getContent(input: NodeKey | FileSelector): Promise<ContentResult>;
     /** Returns keys for both functions and methods. */
-    getAllFunctions(): Promise<NodeKey[]>;
+    getAllFunctions(): Promise<FunctionEntry[]>;
+    getTypeContext(key: NodeKey): Promise<TypeContextResult>;
     /** Find the file and nearest enclosing type of exactly one function or method. */
     getLocation(key: NodeKey): Promise<LocationResult>;
     /** Read precomputed class/file dependencies; class ownership uses SDK containment only. */

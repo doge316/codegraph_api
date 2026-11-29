@@ -52,9 +52,9 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 
 两个流程完成索引操作后，复用当前 SDK 连接依次刷新符号缓存和全量构建依赖图；任一步抛错时两份缓存均失效。原生 SyncResult 的 `failedFilePaths` 仍需调用者检查；缓存反映数据库当前状态。
 
-## 五类符号缓存
+## 符号缓存
 
-- 内部 `loadSymbolNodes(cg)` 分别获取 function、method、class、struct、interface 五类完整节点，不复用或扩大 `getAllFunctions()` 的含义。
+- 内部 `loadSymbolNodes(cg)` 分别获取 function、method、class、struct、interface、variable、constant、type_alias 完整节点，不复用或扩大 `getAllFunctions()` 的含义。
 - 持久化位置：目标仓库 `.codegraph/nodes-cache.json`，结构为 `{ version: 1, nodes: [...] }`。
 - 写入过程：先写 `.codegraph/nodes-cache.json.tmp`，完成后重命名替换正式文件，再使用新内存索引。正常替换不先删除正式文件。
 - 内存 Map 的 key 是 `JSON.stringify([name, normalizedFilePath, startLine])`，value 为原生节点数组，保留同 key 的全部候选。
@@ -83,15 +83,15 @@ HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, 
 
 `getCallees(key)` 匹配后校验节点是 function 或 method。从依赖图 calls 邻接表读取原始调用边；直接目标按 ID 去重并排除入口，自递归的边仍保留。entry 和 functions 中的节点投影为三元 key，edges 保留原生边。只返回图中已解析的直接调用，不递归查询间接调用。
 
-`getContent(key)` 匹配后校验节点属于五类符号。函数、方法及其他语言类型仍用 `await cg.getCode(node.id)` 获取单节点源码。C++ / C# 类型由 `src/class-content.js` 在每次查询时遍历全局索引：C++ 收集完整类型作用域匹配的类外方法，包含嵌套类型的方法；优先沿包含关系，缺失时以限定名及已解析 imports 的文件可见性消歧。C# 核对源码声明中的 partial、完整限定名、泛型数量和外层类型，再按最近 csproj 项目范围关联；没有项目文件时以仓库为范围，多项目无法区分时返回 AMBIGUOUS_NODE。不执行 MSBuild。
+`getContent(key)` 匹配后校验节点属于上述八类符号。函数、方法及其他语言类型仍用 `await cg.getCode(node.id)` 获取单节点源码。C++ / C# 类型由 `src/class-content.js` 在每次查询时遍历全局索引：C++ 收集完整类型作用域匹配的类外方法，包含嵌套类型的方法；优先沿包含关系，缺失时以限定名及已解析 imports 的文件可见性消歧。C# 核对源码声明中的 partial、完整限定名、泛型数量和外层类型，再按最近 csproj 项目范围关联；没有项目文件时以仓库为范围，多项目无法区分时返回 AMBIGUOUS_NODE。不执行 MSBuild。
 
 各片段使用 SDK getCode 读取，再根据行列范围裁剪、去重并以空行连接；C++ 类声明优先、实现按路径和行列排序，C# 部分按路径和行列排序。node 和 filePath 保留输入命中节点，source 可以跨文件；不生成可直接编译的完整单元，不补造 SDK 未索引的成员。关联缓存仅在当前调用内使用。完整文件选择器绕过符号匹配，通过文件系统读取 UTF-8 内容，并查询可选的 file 节点；原有路径边界检查保留。源码拼接不使用依赖图，其他接口的图查询逻辑见对应章节。
 
 `getAllFunctions()` 仍合并 function 和 method，按文件、起始行、ID 排序后投影为三元 key，不负责初始化缓存。
 
-`getLocation(key)` 复用 `findNode(key)` 并校验节点为 function 或 method。文件直接取 `node.filePath`；通过 `cg.getAncestors(node.id)` 按从近到远的顺序查找首个 class、struct 或 interface，作为 `container`。返回 `{ key, filePath, container }`，key 和非空 container 均为三元 key，不增加名称索引或变更缓存格式。嵌套类选择最近的所属类型，方法内的嵌套函数沿祖先关系查找所属类型。未找到时 `container` 为 null，包括文件级函数或 SDK 未记录完整包含关系的情况；不据此推断源码中一定没有所属类。不存在和歧义错误沿用现有 key 查询规则。
+`getLocation(key)` 复用 `findNode(key)` 并校验节点为 function 或 method。文件直接取 `node.filePath`；通过 `cg.getAncestors(node.id)` 按从近到远的顺序查找首个 class、struct 或 interface，作为 `container`。返回 `{ key, filePath, container }`，key 和非空 container 均为三元 key，不增加名称索引或变更缓存格式。嵌套类选择最近的所属类型，方法内的嵌套函数沿祖先关系查找所属类型。未找到 SDK 所属类型且节点为 C++ method 时，调用与 getContent 共用的类归属解析器，结合限定名、using namespace 和头文件可见性查找类声明；多个候选抛 AMBIGUOUS_NODE 并返回候选节点。仍未找到时 container 为 null，包括文件级函数和解析未覆盖的情况；不据此推断源码中一定没有所属类。类归属解析不修改 SDK 包含关系或依赖图，其他不存在和歧义错误沿用现有 key 查询规则。
 
-`getDependencies(level, input)` 只返回 `{ entry, dependencies }`，dependencies 按目标去重，不返回边种类或数量。class 层输入必须唯一匹配 class、struct 或 interface，读取预构建的类依赖邻接表；建图时按 SDK contains 关系将符号端点映射到自身或最近所属类型，聚合 `calls`、`extends`、`implements`、`instantiates`，排除同类型依赖。file 层要求仓库内存在的文件选择器，读取预构建的文件依赖邻接表；建图时按 `filePath` 聚合 `imports` 及上述符号关系，排除同文件关系。class 目标为 NodeKey，file 目标为 FileSelector。只返回直接关系，不计算传递依赖；关系缺失时结果为空数组。
+`getDependencies(level, input)` 只返回 `{ entry, dependencies }`，dependencies 按目标去重，不返回边种类或数量。class 层输入必须唯一匹配 class、struct 或 interface，读取预构建的类依赖邻接表；建图时按 SDK contains 关系将符号端点映射到自身或最近所属类型，聚合 `calls`、`extends`、`implements`、`instantiates`、`references`、`decorates`，排除同类型依赖。file 层要求仓库内存在的文件选择器，读取预构建的文件依赖邻接表；建图时按 `filePath` 聚合 `imports` 及上述符号关系，排除同文件关系。class 目标为 NodeKey，file 目标为 FileSelector。只返回直接关系，不计算传递依赖；关系缺失时结果为空数组。
 
 无效输入或类型不适用抛 `INVALID_SELECTOR`；源码不可用抛 `SOURCE_NOT_FOUND`。SDK 和文件系统错误直接传播。
 
@@ -122,3 +122,18 @@ if (functions.length > 0) {
 // 源码修改后同步，随后使用新的起始行查询。
 await repository.sync();
 ```
+
+装饰器查询：`getCallees` 增加 `decorators: NodeKey[]`，单独返回入口的装饰器函数或类型。`edges` 包含 calls 和 decorates，functions 保持原有语义。依赖图缓存增加 decoratorRelationsVersion 标记，旧缓存从现有索引重建；SDK 索引本身仍需在升级补丁后重新初始化。
+
+`getCallees(key)` 的 `instantiates: NodeKey[]` 返回入口直接实例化的已索引类型（去重排序），`edges` 同时保留 SDK 原生 instantiates 边。`functions` 仍仅含函数/方法，且不递归展开实例化类型的构造函数、成员或基类。字段可为空；SDK 未解析的实例化不补猜。已有依赖图缓存本就收录 instantiates，重启服务即可使用，不需要重建索引。
+
+## 本轮新增契约
+
+符号 key 通常为三元组；仅同名、同文件、同行冲突时增加可选 `symbolId`，调用方必须透传，不能仅凭函数名查询。节点缓存使用 `sourceBindings` 标记，依赖缓存以 `semanticRelationsVersion: 3` 标记新增语义关系，旧缓存自动重建。
+
+新增 POST `/getTypeContext`（请求 `{ projectRoot, key }`），以及同名 JS 方法。以 SDK getTypeHierarchy/getChildren/getOutgoingEdgesFrom/getNodesByIds 提供类型成员、类体初始化关系及向上基类；过滤 SDK 层级图中向下的子类。动态 Python 基类绑定作为独立证据，不伪造 extends。getContent 可读取变量、常量、类型别名，并可为 GoogleTest 宏节点提供 testIdentity。详见 contracts.d.ts / OpenAPI。
+
+
+问题5、6补充：`getDependencies('class', key)` 现将 Python 未解析基类名称所引用的可确认变量定义加入 `dependencies`，并用可选 `bindings: [{ key, reference }]` 标注来源。条件分支的多处定义分别返回，不猜哪个分支会执行，不伪造 class 或 extends。依赖目标因此可以是 variable/constant/type_alias，可直接 getContent；文件依赖亦包含跨文件绑定。旧依赖缓存自动重建。
+
+`getAllFunctions()` 的 GoogleTest 项现直接包含 `testIdentity: { framework, macro, suite, name, displayName }`，例如 `PublicSlapLikeTest.Works`；`name` 继续保持 SDK 符号名以保证 key 可回查。普通函数不增加该字段。使用者可直接显示 testIdentity.displayName，无须读取宏源码。

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { cppUsingNamespaces } from './cpp-using-namespaces.js';
+import { cppUsingNamespaces, cppEnclosingNamespaces } from './cpp-using-namespaces.js';
 
 const TYPE_KINDS = ['class', 'struct', 'interface'];
 export function cppMethodScope(node) {
@@ -53,6 +53,13 @@ export function createCppOwnerResolver(cg, projectRoot) {
             if (!types.some(type => type.qualifiedName === scope || type.qualifiedName?.endsWith(`::${scope}`))) return null;
             let candidates = typesByName.get(scope) || [];
             const visible = visibleFiles(method.filePath);
+            if (!candidates.some(type => visible.has(type.filePath))
+                && types.some(type => type.qualifiedName?.endsWith(`::${scope}`))) {
+                for (const namespace of cppEnclosingNamespaces(await sourceFor(method.filePath), method)) {
+                    const lexical = (typesByName.get(`${namespace}::${scope}`) || []).filter(type => visible.has(type.filePath));
+                    if (lexical.length) { candidates = lexical; break; }
+                }
+            }
             if (!candidates.some(type => visible.has(type.filePath))
                 && types.some(type => type.qualifiedName?.endsWith(`::${scope}`))) {
                 const imports = cppUsingNamespaces(await sourceFor(method.filePath), method);

@@ -24,13 +24,16 @@ export const apiDocumentation = {
     components: { schemas: {
         NodeKey: {
             ...object({
+                symbolId: { type: 'string', description: '仅用于同名同文件同行符号消歧，索引重建后须重新获取' },
                 name: { type: 'string', description: '符号名称' },
                 filePath: { type: 'string', description: '仓库相对路径' },
                 startLine: { type: 'integer', minimum: 1, description: '起始行号，从 1 开始' }
             }),
+            required: ['name', 'filePath', 'startLine'],
             additionalProperties: false,
             example: { name: 'run', filePath: 'src/worker.py', startLine: 8 }
         },
+        FunctionEntry: object({ name: string, filePath: string, startLine: integer, symbolId: string, testIdentity: object({ framework: string, macro: string, suite: string, name: string, displayName: string }) }, ['name', 'filePath', 'startLine']),
         Node: {
             ...object({
                 id: string, kind: string, name: string, qualifiedName: string,
@@ -54,18 +57,21 @@ export const apiDocumentation = {
             filesChecked: integer, filesAdded: integer, filesModified: integer,
             filesRemoved: integer, nodesUpdated: integer, durationMs: { type: 'number' }
         }),
+        TypeContextResult: object({ key: ref('NodeKey'), members: array(object({ key: ref('NodeKey'), node: ref('Node') })), initializers: array(object({ key: ref('NodeKey'), node: ref('Node'), edge: ref('Edge') })), bases: array(object({ key: ref('NodeKey'), node: ref('Node') })), edges: array(ref('Edge')), bindings: array({ type: 'object', additionalProperties: true }), unresolved: array({ type: 'object', additionalProperties: true }) }),
         CallResult: object({ entry: ref('NodeKey'), functions: array(ref('NodeKey')), decorators: array(ref('NodeKey')), instantiates: array(ref('NodeKey')), edges: array(ref('Edge')) }),
         ContentResult: object({
+            testIdentity: object({ framework: { type: 'string', enum: ['googletest'] }, macro: string, suite: string, name: string, displayName: string }),
             node: nullable(ref('Node')),
             filePath: { type: 'string', description: '输入节点所在文件；合并类型源码可能还来自其他文件' },
             source: { type: 'string', description: '源码文本；C++ 类型包含已索引类外方法，C# partial 包含匹配部分，片段以空行连接' }
-        }),
+        }, ['node', 'filePath', 'source']),
         LocationResult: object({ key: ref('NodeKey'), filePath: string, container: nullable(ref('NodeKey')) }),
         FileSelector: object({ kind: { type: 'string', enum: ['file'] }, filePath: string }),
         DependencyResult: object({
             entry: { anyOf: [ref('NodeKey'), ref('FileSelector')] },
-            dependencies: { type: 'array', items: { anyOf: [ref('NodeKey'), ref('FileSelector')] } }
-        }),
+            dependencies: { type: 'array', items: { anyOf: [ref('NodeKey'), ref('FileSelector')] } },
+            bindings: array(object({ key: ref('NodeKey'), reference: { type: 'object', additionalProperties: true } }))
+        }, ['entry', 'dependencies']),
         ErrorResponse: object({ error: object({
             code: string, message: string, candidates: array(ref('Node')),
             result: { type: 'object', additionalProperties: true }
@@ -89,7 +95,8 @@ export function routeDocumentation(operationId, summary, description, schema, ta
 export const resultSchema = {
     initialize: { anyOf: [ref('IndexResult'), ref('SyncResult')] },
     sync: ref('SyncResult'),
-    getAllFunctions: array(ref('NodeKey')),
+    getAllFunctions: array(ref('FunctionEntry')),
+    getTypeContext: ref('TypeContextResult'),
     getCallees: ref('CallResult'),
     getContent: ref('ContentResult'),
     getLocation: ref('LocationResult'),

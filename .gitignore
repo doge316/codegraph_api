@@ -2,3 +2,6 @@ node_modules/
 .codegraph/
 coverage/
 doc/
+test/
+examples/
+问题汇总/

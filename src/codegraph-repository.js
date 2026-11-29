@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { getTypeContext } from './type-context.js';
 import path from 'node:path';
 import codegraph from '@colbymchenry/codegraph';
 import { normalizeLanguages, collectLanguageFiles } from './language-scope.js';
@@ -135,6 +136,10 @@ export class CodeGraphRepository {
                 : await this.#nodeCache.findNode(input, cg);
             return getContent(cg, this.projectRoot, node);
         }, true);
+    }
+
+    async getTypeContext(key) {
+        return this.withGraph(async cg => getTypeContext(cg, await this.#nodeCache.findNode(key, cg)), true);
     }
 
     async getAllFunctions() {

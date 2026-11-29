@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { googleTestIdentity } from './gtest-identity.js';
+import { sdkKeyMapper } from './symbol-key.js';
 import path from 'node:path';
 import { getClassContent } from './class-content.js';
 import { createCppOwnerResolver } from './cpp-owner.js';
@@ -48,11 +50,16 @@ export async function getLocation(cg, node, projectRoot) {
     if (!container && node.language === 'cpp' && node.kind === 'method') {
         container = await createCppOwnerResolver(cg, projectRoot).resolve(node);
     }
-    return { key: toKey(node), filePath: node.filePath, container: container ? toKey(container) : null };
+    const mapper = typeof cg.getNodesByKind === 'function' ? sdkKeyMapper(cg) : toKey;
+    return { key: mapper(node), filePath: node.filePath, container: container ? mapper(container) : null };
 }
 
 export function getAllFunctions(cg) {
-    return cg.getNodesByKind('function').concat(cg.getNodesByKind('method')).sort(compareNodes).map(toKey);
+    const key = sdkKeyMapper(cg);
+    return cg.getNodesByKind('function').concat(cg.getNodesByKind('method')).sort(compareNodes).map(node => {
+        const testIdentity = googleTestIdentity(node, `${node.name}${node.signature || ''}`);
+        return { ...key(node), ...(testIdentity ? { testIdentity } : {}) };
+    });
 }
 
 export function getCallees(graph, node) {
@@ -73,13 +80,14 @@ export async function getContent(cg, projectRoot, input) {
         return { node: fileNode, filePath: filePath, source: await fs.readFile(absolutePath, 'utf8') };
     }
     const node = input;
-    if (!isFunction(node) && node.kind !== 'class' && node.kind !== 'struct' && node.kind !== 'interface') {
-        throw apiError('INVALID_SELECTOR', 'Content queries accept functions, methods, classes, structs, interfaces, or files.');
+    if (!isFunction(node) && node.kind !== 'class' && node.kind !== 'struct' && node.kind !== 'interface' && !['variable', 'constant', 'type_alias'].includes(node.kind)) {
+        throw apiError('INVALID_SELECTOR', 'Content queries accept callable/type symbols, variables, constants, type aliases, or files.');
     }
     const merged = await getClassContent(cg, projectRoot, node);
     const source = merged ?? await cg.getCode(node.id);
     if (source === null || source === undefined) {
         throw apiError('SOURCE_NOT_FOUND', 'The indexed symbol source is unavailable; sync the repository.');
     }
-    return { node: node, filePath: node.filePath, source: source };
+    const testIdentity = googleTestIdentity(node, source);
+    return { node: node, filePath: node.filePath, source: source, ...(testIdentity ? { testIdentity } : {}) };
 }
