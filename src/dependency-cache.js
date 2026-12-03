@@ -37,7 +37,7 @@ export class DependencyCache {
     async #load(cg) {
         try {
             const snapshot = JSON.parse(await fs.readFile(this.filePath, 'utf8'));
-            if (snapshot.decoratorRelationsVersion !== 1 || snapshot.semanticRelationsVersion !== 3) throw new Error('Semantic relations cache needs rebuilding.');
+            if (snapshot.decoratorRelationsVersion !== 1 || snapshot.semanticRelationsVersion !== 4) throw new Error('Semantic relations cache needs rebuilding.');
             this.#graph = new DependencyGraph(snapshot);
             return this.#graph;
         } catch (error) {

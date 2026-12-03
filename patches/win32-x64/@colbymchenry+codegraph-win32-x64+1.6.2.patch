@@ -1,3 +1,120 @@
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.d.ts
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.d.ts
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.d.ts
+@@ -1126,6 +1126,10 @@
+         sourceFilePath: string;
+         sourceLanguage: Language;
+     }>;
++    /** Re-open source-dependent resolutions after body-only edits, including
++     * fixture/helper edits that do not change a referenced target's signature.
++     * This reads indexed metadata, never scans source files. */
++    refreshSemanticReferences(): number;
+     /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
+     deleteEdgesByIds(edgeIds: number[]): number;
+     /**
+@@ -1183,4 +1187,3 @@
+      */
+     clear(): void;
+ }
+-//# sourceMappingURL=queries.d.ts.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/db/queries.js
+@@ -3317,6 +3317,32 @@
+         }
+         return out;
+     }
++    /** Re-open source-dependent resolutions after body-only edits, including
++     * fixture/helper edits that do not change a referenced target's signature.
++     * This reads indexed metadata, never scans source files. */
++    refreshSemanticReferences() {
++        return this.db.transaction(() => {
++            const rows = this.db.prepare(`SELECT e.*, src.file_path AS source_file_path,
++        src.language AS source_language FROM edges e JOIN nodes src ON src.id=e.source
++        WHERE json_extract(e.metadata, '$.semanticDependency') = 1`).all();
++            const ids = [];
++            const refs = [];
++            for (const row of rows) {
++                const edge = rowToEdge(row);
++                const name = edge.metadata?.refName;
++                if (typeof name !== 'string' || edge.line == null || edge.column == null)
++                    continue;
++                ids.push(row.id);
++                refs.push({ fromNodeId: edge.source, referenceName: name,
++                    referenceKind: (edge.metadata?.refKind ?? edge.kind),
++                    line: edge.line, column: edge.column, filePath: row.source_file_path,
++                    language: row.source_language });
++            }
++            const count = this.replaceResolutionEdgesWithUnresolvedRefs(ids, refs);
++            this.db.prepare("UPDATE unresolved_refs SET status = 'pending' WHERE status = 'failed' AND reference_name LIKE '@python:%'").run();
++            return count;
++        })();
++    }
+     /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
+     deleteEdgesByIds(edgeIds) {
+         if (edgeIds.length === 0)
+@@ -3556,4 +3582,3 @@
+     }
+     return { links: [...links.values()], pairs };
+ }
+-//# sourceMappingURL=queries.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/extraction-version.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/extraction-version.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/extraction-version.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/extraction-version.js
+@@ -24,5 +24,4 @@
+  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
+  * in the product is load-bearing").
+  */
+-exports.EXTRACTION_VERSION = 27;
+-//# sourceMappingURL=extraction-version.js.map
+\ No newline at end of file
++exports.EXTRACTION_VERSION = 28;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
+@@ -136,6 +136,7 @@
+     '.cc': 'cpp',
+     '.cxx': 'cpp',
+     '.hpp': 'cpp',
++    '.hh': 'cpp',
+     '.hxx': 'cpp',
+     '.cs': 'csharp',
+     // ASP.NET Razor / Blazor markup — custom RazorExtractor (links @model/@inject/
+@@ -897,4 +898,3 @@
+     };
+     return names[language] || language;
+ }
+-//# sourceMappingURL=grammars.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
+@@ -183,7 +183,7 @@
+  * languages keep the decoded path).
+  */
+ function tryKernelExtractRaw(filePath, source, language) {
+-    if (!kernelRoutes(language) || POST_PASSES[language])
++    if (!kernelRoutes(language) || language === 'python' || (language === 'cpp' && /\btemplate\b/.test(source)) || (language === 'java' && /\byield\b/.test(source)) || POST_PASSES[language])
+         return null;
+     const kernel = (0, loader_1.getKernel)();
+     if (!kernel)
+@@ -248,7 +248,7 @@
+  * only that file's speedup.
+  */
+ function tryKernelExtract(filePath, source, language) {
+-    if (!kernelRoutes(language))
++    if (!kernelRoutes(language) || language === 'python' || (language === 'cpp' && /\btemplate\b/.test(source)) || (language === 'java' && /\byield\b/.test(source)))
+         return null;
+     const kernel = (0, loader_1.getKernel)();
+     if (!kernel)
+@@ -282,4 +282,3 @@
+         return null;
+     }
+ }
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
 diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/languages/c-cpp.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/languages/c-cpp.js
 --- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/languages/c-cpp.js
 +++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/languages/c-cpp.js
@@ -10,7 +127,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
                  queue.push(child);
              }
          }
-@@ -176,9 +176,12 @@
+@@ -176,9 +176,13 @@
      if (!declarator)
          return undefined;
      const qid = findDeclaratorQualifiedId(declarator);
@@ -19,14 +136,15 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
 -    const parts = (0, tree_sitter_helpers_1.getNodeText)(qid, source).trim().split('::').filter(Boolean);
 +    if (!qid) {
 +        let name = declarator;
-+        while (name && ['function_declarator', 'pointer_declarator', 'reference_declarator'].includes(name.type)) name = name.childForFieldName('declarator') || name.namedChild(0);
++        while (name && ['function_declarator', 'pointer_declarator', 'reference_declarator'].includes(name.type))
++            name = name.childForFieldName('declarator') || name.namedChild(0);
 +        return name?.type === 'template_function' ? name.childForFieldName('name')?.text : undefined;
 +    }
 +    const parts = stripCppTemplateArgs((0, tree_sitter_helpers_1.getNodeText)(qid, source)).trim().split('::').filter(Boolean);
      return parts[parts.length - 1];
  }
  function extractCppReceiverType(node, source) {
-@@ -188,7 +191,7 @@
+@@ -188,7 +192,7 @@
      const qid = findDeclaratorQualifiedId(declarator);
      if (!qid)
          return undefined;
@@ -35,464 +153,43 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
      if (parts.length <= 1)
          return undefined;
      // An out-of-line template method definition carries the class's template
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
-@@ -444,6 +444,7 @@
-      * Uses a mutex to prevent concurrent indexing operations.
+@@ -2082,4 +2086,3 @@
+         return null;
+     },
+ };
+-//# sourceMappingURL=c-cpp.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.d.ts
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.d.ts
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.d.ts
+@@ -506,6 +506,8 @@
+      * callers. Mirrored in the kernel's extract_infix_call (kotlin.rs).
       */
-     async indexAll(options = {}) {
-+        await require('./extraction/grammars').loadGrammarsForLanguages(['python', 'csharp']);
-         return this.indexMutex.withLock(async () => {
-             try {
-                 this.fileLock.acquire();
-@@ -760,6 +761,7 @@
-      * Uses a mutex to prevent concurrent indexing operations.
-      */
-     async sync(options = {}) {
-+        await require('./extraction/grammars').loadGrammarsForLanguages(['python', 'csharp']);
-         return this.indexMutex.withLock(async () => {
-             try {
-                 this.fileLock.acquire();
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
-@@ -1049,6 +1049,30 @@
-         }, ref);
-     }
-     resolveOneInner(ref) {
-+        if (ref.language === 'python' && ref.referenceKind === 'decorates') {
-+            const target = require('./python-dynamic-module').pythonDecoratorTarget(ref, this.context);
-+            if (target) return { original: ref, targetNodeId: target, confidence: 0.9, resolvedBy: 'import' };
-+        }
-+        // A generic base binds the declared type, not its call-site type arguments.
-+        if (['java', 'csharp', 'cpp'].includes(ref.language) && ['extends', 'implements'].includes(ref.referenceKind) && ref.referenceName.includes('<')) {
-+            let name = ref.referenceName;
-+            let previous;
-+            do { previous = name; name = name.replace(/<[^<>]*>/g, ''); } while (name !== previous);
-+            if (!name.includes('<') && name !== ref.referenceName) return this.resolveOneInner({ ...ref, referenceName: name });
-+        }
-+        // C# extraction retains explicit type arguments in invocation names.
-+        // Normalize only balanced generic suffixes, keeping the receiver intact.
-+        if (ref.language === 'csharp' && ref.referenceKind === 'calls' && ref.referenceName.includes('<')) {
-+            const invocation = require('./csharp-generic-call').normalizeCsharpGenericCall(ref.referenceName);
-+            if (invocation) {
-+                const resolved = this.resolveOneInner({ ...ref, referenceName: invocation.name });
-+                if (!resolved) return null;
-+                const target = this.nodeById(resolved.targetNodeId);
-+                const selected = require('./csharp-generic-call').selectGenericOverload(target, invocation.arity, ref, this.context);
-+                if (!selected) return null;
-+                return { ...resolved, targetNodeId: selected.id, original: ref };
-+            }
-+        }
-         // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
-         // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
-         if ((0, cpp_constructor_1.isCppConstructorRef)(ref))
-@@ -2272,6 +2296,8 @@
-      * serve; anything else stays a silent miss rather than a wrong edge.
-      */
-     isPythonProjectModule(ref, receiver) {
-+        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, this.context);
-+        if (dynamicModule && (0, import_resolver_1.findPythonModuleFile)(dynamicModule, this.context, ref.filePath)) return true;
-         for (const imp of this.context.getImportMappings(ref.filePath, ref.language)) {
-             if (imp.localName !== receiver)
-                 continue;
-@@ -2284,7 +2310,9 @@
-                 : imp.source.endsWith('.')
-                     ? `${imp.source}${imp.exportedName}`
-                     : `${imp.source}.${imp.exportedName}`;
--            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context)) {
-+            // Absolute Python module paths need the same fallback as member resolution.
-+            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context)
-+                || (0, import_resolver_1.findPythonModuleFile)(specifier, this.context, ref.filePath)) {
-                 return true;
-             }
-         }
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
-@@ -41,6 +41,7 @@
- exports.isNixPathImportRef = isNixPathImportRef;
- exports.clearImportResolverMemos = clearImportResolverMemos;
- exports.resolveImportPath = resolveImportPath;
-+exports.findPythonModuleFile = findPythonModuleFile;
- exports.isExternalImport = isExternalImport;
- exports.clearCppIncludeDirCache = clearCppIncludeDirCache;
- exports.loadCppIncludeDirs = loadCppIncludeDirs;
-@@ -1697,6 +1698,10 @@
-     // submodule (a file), not a symbol, so the generic symbol lookup below would
-     // search the *package* for `certs` instead of looking inside the module.
-     if (ref.language === 'python') {
-+        const receiver = ref.referenceName.split('.')[0];
-+        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, context);
-+        const dynamicResult = dynamicModule ? resolvePythonModuleMember(ref, [{ localName: receiver, source: dynamicModule, isNamespace: true }], context) : null;
-+        if (dynamicResult) return dynamicResult;
-         const pyResult = resolvePythonModuleMember(ref, imports, context);
-         if (pyResult)
-             return pyResult;
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/name-matcher.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/name-matcher.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/name-matcher.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/name-matcher.js
-@@ -2712,6 +2712,15 @@
-     memo.set(dir, modules);
-     return modules;
- }
-+function findPythonFixture(receiver, ref, context, requireDecorator = false) {
-+    const fixtures = context.getNodesByName(receiver)
-+        .filter((n) => n.kind === 'function' && n.language === 'python' && isFixtureInReach(n, ref.filePath, context)
-+            && (!requireDecorator || isDecoratedFixture(n, context)))
-+        .sort((a, b) => (a.filePath === ref.filePath ? -1 : 0) - (b.filePath === ref.filePath ? -1 : 0) || b.filePath.length - a.filePath.length);
-+    return fixtures[0];
-+}
-+
-+exports.findPythonFixture = findPythonFixture;
- const PY_FIXTURE_TYPES = new WeakMap();
- /**
-  * The class a pytest fixture returns, for a test parameter of its name — the
-@@ -2737,10 +2746,7 @@
-     const signature = caller && (caller.kind === 'function' || caller.kind === 'method')
-         ? lines.slice(caller.startLine - 1, caller.startLine + 4).join(' ').split(/\)\s*(?:->[^:]*)?:/)[0] ?? '' : '';
-     if (new RegExp(`[(,]\\s*${receiver}\\s*(?:[:=,)]|$)`).test(signature)) {
--        const fixtures = context.getNodesByName(receiver)
--            .filter((n) => n.kind === 'function' && n.language === 'python' && isFixtureInReach(n, ref.filePath, context))
--            .sort((a, b) => (a.filePath === ref.filePath ? -1 : 0) - (b.filePath === ref.filePath ? -1 : 0) || b.filePath.length - a.filePath.length);
--        const fixture = fixtures[0];
-+        const fixture = findPythonFixture(receiver, ref, context);
-         if (fixture) {
-             const body = (context.getFileLines?.(fixture.filePath) ?? context.readFile(fixture.filePath)?.split(/\r?\n/) ?? [])
-                 .slice(fixture.startLine, fixture.endLine).join('\n');
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js
-new file mode 100644
---- /dev/null
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js
-@@ -0,0 +1,229 @@
-+"use strict";
-+// SDK tree-sitter syntax and import mappings; abstract values only, no execution.
-+exports.pythonDynamicModule = pythonDynamicModule;
-+exports.pythonBindingAt = pythonBindingAt;
-+exports.pythonDecoratorTarget = function(ref,context) {
-+    const binding=pythonBindingAt(ref,ref.referenceName,context);
-+    return binding?.kind==='instance' ? binding.name : null;
-+};
-+const UNKNOWN = null;
-+const CACHE = new WeakMap();
-+function field(n, name) { return n?.childForFieldName(name); }
-+function children(n) { return n?.namedChildren || []; }
-+function value(kind, name, file) { return { kind, name, file }; }
-+function identical(a,b) { return JSON.stringify(a) === JSON.stringify(b); }
-+function merge(a,b) {
-+    const out = new Map();
-+    for (const name of new Set([...a.keys(),...b.keys()])) out.set(name,identical(a.get(name),b.get(name)) ? a.get(name) : UNKNOWN);
-+    return out;
-+}
-+function fileModel(file, context) {
-+    let cache=CACHE.get(context); if(!cache)CACHE.set(context,cache=new Map());
-+    const source=context.readFile(file); if(!source)return null;
-+    const previous=cache.get(file);if(previous?.source===source)return previous;
-+    const parser=require('../extraction/grammars').getParser('python');if(!parser)return null;
-+    const tree=parser.parse(source);if(tree.rootNode.hasError){tree.delete();return null;}
-+    // Bounded query-local syntax cache: never persist trees across a file change.
-+    if(previous)previous.tree.delete();
-+    if(cache.size>128){for(const model of cache.values())model.tree.delete();cache.clear();}
-+    const model={source,tree,file};cache.set(file,model);return model;
-+}
-+function literal(n) {
-+    if(n?.type!=='string')return null;
-+    const text=n.text;
-+    const m=/^(['"])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\.*)\1$/.exec(text);
-+    return m?.[2]||null;
-+}
-+function dotted(n) { return n?.text?.replace(/\s+/g,'')||''; }
-+function expr(n,env,state) {
-+    if(!n)return UNKNOWN;
-+    if(n.type==='identifier')return env.get(n.text)||UNKNOWN;
-+    if(n.type==='parenthesized_expression')return expr(children(n)[0],env,state);
-+    if(n.type==='call') {
-+        const fn=field(n,'function'),name=dotted(fn),args=children(field(n,'arguments'));
-+        let loader=expr(fn,env,state);
-+        if(fn?.type==='attribute') {
-+            const object=expr(field(fn,'object'),env,state),attribute=field(fn,'attribute')?.text;
-+            if(object?.kind==='importlib'&&attribute==='import_module')loader=value('loader','import_module');
-+        }
-+        if(loader?.kind==='loader'&&args.length===1) {
-+            const specifier=literal(args[0]);return specifier&&!specifier.startsWith('.')?value('module',specifier):UNKNOWN;
-+        }
-+        if(loader?.kind==='localClass') {
-+            const targets=state.context.getNodesByName(loader.name).filter(n=>n.filePath===state.file&&n.kind==='class');
-+            if(targets.length===1)return value('instance',targets[0].id,state.file);
-+        }
-+        if(loader?.kind==='imported') {
-+            const reference={fromNodeId:'',referenceName:loader.name,referenceKind:'imports',filePath:state.file,language:'python',line:n.startPosition.row+1,column:n.startPosition.column};
-+            const resolved=require('./import-resolver').resolveViaImport(reference,state.context);
-+            const target=resolved&&state.context.getNodeById?.(resolved.targetNodeId);
-+            if(target&&['class','struct','interface'].includes(target.kind))return value('instance',target.id,target.filePath);
-+        }
-+        if(loader?.kind==='function'&&args.length===0&&state.depth<12) {
-+            const model=fileModel(loader.file,state.context);const declaration=findDefinition(model,loader.name);
-+            if(declaration&&!state.seen.has(loader.file+'\0'+loader.name)) {
-+                const seen=new Set(state.seen);seen.add(loader.file+'\0'+loader.name);
-+                const global=globalEnvironment(model,{...state,seen,depth:state.depth+1});
-+                return runFunction(declaration,global,{...state,file:loader.file,seen,depth:state.depth+1},null).returned;
-+            }
-+        }
-+        return UNKNOWN;
-+    }
-+    if(n.type==='attribute') {
-+        const object=expr(field(n,'object'),env,state),attr=field(n,'attribute')?.text;
-+        if(object?.kind==='importlib'&&attr==='import_module')return value('loader','import_module');
-+    }
-+    return UNKNOWN;
-+}
-+function findDefinition(model,name) {
-+    if(!model)return null;
-+    for(const statement of children(model.tree.rootNode)) {
-+        const fn=statement.type==='decorated_definition'?field(statement,'definition'):statement;
-+        if(fn?.type==='function_definition'&&field(fn,'name')?.text===name)return fn;
-+    }
-+    return null;
-+}
-+function importStatement(n,env,state) {
-+    // Use SDK's canonical import parser (supports aliases/multiline imports).
-+    const mappings=require('./import-resolver').extractImportMappings(state.file,n.text,'python');
-+    for(const mapping of mappings) {
-+        if(mapping.source==='importlib'&&mapping.exportedName==='import_module')env.set(mapping.localName,value('loader','import_module'));
-+        else if(mapping.source==='importlib'&&mapping.isNamespace)env.set(mapping.localName,value('importlib','importlib'));
-+        else env.set(mapping.localName,value('imported',mapping.localName,state.file));
-+    }
-+}
-+function invalidateTargets(n,env) {
-+    if(!n)return;
-+    if(n.type==='identifier')env.set(n.text,UNKNOWN);
-+    else if(['pattern_list','tuple_pattern','list_pattern','tuple','list'].includes(n.type))for(const child of children(n))invalidateTargets(child,env);
-+}
-+function statement(n,env,state,stop) {
-+    if(!n)return {};
-+    if(stop && n.startPosition.row+1>stop.line)return {stopped:true};
-+    if(['comment','pass_statement'].includes(n.type))return {};
-+    if(n.type==='decorated_definition')return statement(field(n,'definition'),env,state,stop);
-+    if(n.type==='function_definition'||n.type==='class_definition') {
-+        const name=field(n,'name')?.text;
-+        env.set(name,n.type==='function_definition'?value('function',name,state.file):value('localClass',name,state.file));return {};
-+    }
-+    if(n.type==='import_statement'||n.type==='import_from_statement') {importStatement(n,env,state);return {};}
-+    if(n.type==='expression_statement') {
-+        for(const child of children(n)) {
-+            if(child.type==='assignment') {
-+                const left=field(child,'left'),right=field(child,'right');
-+                if(left?.type==='identifier')env.set(left.text,expr(right,env,state));else invalidateTargets(left,env);
-+            } else if(child.type==='augmented_assignment'||child.type==='named_expression')invalidateTargets(field(child,'left')||field(child,'name'),env);
-+            else if(child.type==='yield')return {returned:expr(children(child)[0],env,state),hasReturn:true};
-+        }
-+        return {};
-+    }
-+    if(n.type==='delete_statement'){for(const child of children(n))invalidateTargets(child,env);return {};}
-+    if(n.type==='return_statement')return {returned:expr(children(n)[0],env,state),hasReturn:true};
-+    if(n.type==='raise_statement')return {raised:true};
-+    if(n.type==='if_statement'||n.type==='elif_clause') {
-+        const first=new Map(env),second=new Map(env);
-+        const a=runBlock(field(n,'consequence'),first,state,stop);
-+        const alternative=field(n,'alternative');
-+        const b=alternative?(alternative.type==='elif_clause'?statement(alternative,second,state,stop):runBlock(field(alternative,'body')||alternative,second,state,stop)):{};
-+        if(a.stopped||b.stopped){const selected=a.stopped?first:second;env.clear();for(const entry of selected)env.set(...entry);return {stopped:true};}
-+        const joined=merge(first,second);env.clear();for(const entry of joined)env.set(...entry);
-+        if(a.hasReturn&&b.hasReturn)return {hasReturn:true,returned:identical(a.returned,b.returned)?a.returned:UNKNOWN};
-+        if(a.hasReturn||b.hasReturn)return {hasReturn:true,returned:UNKNOWN};
-+        return {};
-+    }
-+    if(n.type==='try_statement') {
-+        const before=new Map(env),happy=new Map(env);
-+        let result=runBlock(field(n,'body'),happy,state,stop);
-+        if(result.stopped){env.clear();for(const entry of happy)env.set(...entry);return result;}
-+        const catches=children(n).filter(c=>c.type==='except_clause');
-+        for(const clause of catches){const failed=new Map(before);const branch=runBlock(field(clause,'body')||clause,failed,state,stop);const joined=merge(happy,failed);happy.clear();for(const entry of joined)happy.set(...entry);if(branch.hasReturn||result.hasReturn)result={hasReturn:true,returned:UNKNOWN};}
-+        const finallyNode=children(n).find(c=>c.type==='finally_clause');
-+        if(finallyNode){const ending=runBlock(field(finallyNode,'body')||finallyNode,happy,state,stop);if(ending.hasReturn||ending.stopped||ending.raised)result=ending;}
-+        env.clear();for(const entry of happy)env.set(...entry);return result;
-+    }
-+    if(['for_statement','while_statement','with_statement','match_statement'].includes(n.type)) {
-+        // Zero or multiple iterations/exceptional entry: only unchanged bindings survive.
-+        const branch=new Map(env);invalidateTargets(field(n,'left')||field(n,'target'),branch);
-+        const result=runBlock(field(n,'body'),branch,state,stop);
-+        if(result.stopped){env.clear();for(const entry of branch)env.set(...entry);return result;}
-+        const joined=merge(env,branch);env.clear();for(const entry of joined)env.set(...entry);return {};
-+    }
-+    if(n.type==='global_statement'||n.type==='nonlocal_statement'){for(const child of children(n))invalidateTargets(child,env);return {};}
-+    // Unknown statements cannot produce a module binding.
-+    return {};
-+}
-+function runBlock(block,env,state,stop) {
-+    const statements=block?.type==='block'||block?.type==='module'?children(block):children(block).filter(c=>c.type==='block').flatMap(children);
-+    for(const n of statements) {
-+        if(stop&&n.startPosition.row+1===stop.line&&n.startPosition.column>=stop.column)return {stopped:true};
-+        const result=statement(n,env,state,stop);
-+        if(result.stopped||result.hasReturn||result.raised)return result;
-+    }
-+    return {};
-+}
-+function globalEnvironment(model,state) {
-+    const env=new Map();runBlock(model.tree.rootNode,env,{...state,file:model.file},null);return env;
-+}
-+function runFunction(fn,global,state,stop,fixtureResolver) {
-+    const env=new Map(global);
-+    for(const parameter of children(field(fn,'parameters'))) {
-+        const name=parameter.type==='identifier'?parameter.text:field(parameter,'name')?.text;
-+        if(name)env.set(name,fixtureResolver?.(name)||UNKNOWN);
-+    }
-+    const result=runBlock(field(fn,'body'),env,state,stop);return {...result,env};
-+}
-+function pythonBindingAt(ref,receiver,context) {
-+    const caller=context.getNodeById?.(ref.fromNodeId);if(!caller)return UNKNOWN;
-+    const model=fileModel(ref.filePath,context);if(!model)return UNKNOWN;
-+    const state={file:ref.filePath,context,depth:0,seen:new Set()};
-+    const global=globalEnvironment(model,state);
-+    if(ref.referenceKind==='decorates') {
-+        const env=new Map();runBlock(model.tree.rootNode,env,state,{line:ref.line,column:ref.column??0});
-+        return env.get(receiver)||UNKNOWN;
-+    }
-+    if(caller.kind==='file'){
-+        const env=new Map();runBlock(model.tree.rootNode,env,state,{line:ref.line,column:ref.column??0});return env.get(receiver)||UNKNOWN;
-+    }
-+    let fn=null;const pending=[model.tree.rootNode];
-+    while(pending.length){const n=pending.pop();if(n.type==='function_definition'&&n.startPosition.row+1===caller.startLine&&field(n,'name')?.text===caller.name){fn=n;break;}pending.push(...children(n));}
-+    if(!fn)return UNKNOWN;
-+    const fixtureResolver=name=>{
-+        if(!caller.name.startsWith('test'))return UNKNOWN;
-+        const fixture=fixtureByName(name,ref,context);if(!fixture)return UNKNOWN;
-+        const fm=fileModel(fixture.filePath,context),definition=findDefinition(fm,fixture.name);if(!definition)return UNKNOWN;
-+        const globals=globalEnvironment(fm,state);
-+        return runFunction(definition,globals,{...state,file:fixture.filePath,depth:1,seen:new Set([fixture.filePath+'\0'+fixture.name])},null).returned;
-+    };
-+    const result=runFunction(fn,global,state,{line:ref.line,column:ref.column??0},fixtureResolver);
-+    return result.env.get(receiver)||UNKNOWN;
-+}
-+function pythonDynamicModule(ref,receiver,context){const result=pythonBindingAt(ref,receiver,context);return result?.kind==='module'?result.name:null;}
-+
-+function fixtureByName(name,ref,context) {
-+    const direct=require('./name-matcher').findPythonFixture(name,ref,context,true);
-+    if(direct)return direct;
-+    // Pytest fixtures are resolved in the test module then nearest conftest.
-+    const files=[ref.filePath];let dir=ref.filePath.includes('/')?ref.filePath.slice(0,ref.filePath.lastIndexOf('/')):'';
-+    for(;;){files.push(dir?dir+'/conftest.py':'conftest.py');if(!dir)break;dir=dir.includes('/')?dir.slice(0,dir.lastIndexOf('/')):'';}
-+    for(const file of files){
-+        const model=fileModel(file,context);if(!model)continue;
-+        const mappings=context.getImportMappings(file,'python');
-+        const matches=[];
-+        for(const decorated of children(model.tree.rootNode).filter(n=>n.type==='decorated_definition')){
-+            const fn=field(decorated,'definition');if(fn?.type!=='function_definition')continue;
-+            for(const decorator of children(decorated).filter(n=>n.type==='decorator')){
-+                const call=children(decorator)[0];if(call?.type!=='call')continue;
-+                const qualified=dotted(field(call,'function'));
-+                const legitimate=mappings.some(m=>m.source==='pytest'&&
-+                    (m.isNamespace?qualified===m.localName+'.fixture':m.exportedName==='fixture'&&qualified===m.localName));
-+                if(!legitimate)continue;
-+                const keyword=children(field(call,'arguments')).find(n=>n.type==='keyword_argument'&&field(n,'name')?.text==='name');
-+                if(literal(field(keyword,'value'))!==name)continue;
-+                const original=field(fn,'name')?.text;
-+                matches.push(...context.getNodesByName(original).filter(n=>n.filePath===file&&n.kind==='function'&&n.startLine===fn.startPosition.row+1));
-+            }
-+        }
-+        if(matches.length===1)return matches[0];if(matches.length>1)return null;
-+    }
-+    return null;
-+}
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js
-new file mode 100644
---- /dev/null
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js
-@@ -0,0 +1,81 @@
-+"use strict";
-+exports.normalizeCsharpGenericCall=normalizeCsharpGenericCall;
-+exports.selectGenericOverload=selectGenericOverload;
-+const field=(n,name)=>n?.childForFieldName(name);
-+function normalizeCsharpGenericCall(name){
-+    let depth=0,out='',arity=0,comma=0;
-+    for(const char of name){if(char==='<'){if(depth===0)comma=1;depth++;}else if(char==='>'){if(--depth<0)return null;if(depth===0)arity=comma;}else if(depth===0){out+=char;if(char==='.')arity=0;}else if(char===','&&depth===1)comma++;}
-+    if(depth||!name.includes('<')||!/^(?:[\w]+\.)*[\w]+$/.test(out))return null;
-+    return {name:out,arity};
-+}
-+function parse(file,context){const parser=require('../extraction/grammars').getParser('csharp');const source=context.readFile(file);return parser&&source?parser.parse(source):null;}
-+function walk(node,predicate){const pending=[node];while(pending.length){const n=pending.pop();if(predicate(n))return n;pending.push(...n.namedChildren);}return null;}
-+function declaration(node,tree){return walk(tree.rootNode,n=>n.type==='method_declaration'&&n.startPosition.row+1===node.startLine&&n.startPosition.column===(node.startColumn??n.startPosition.column)&&field(n,'name')?.text===node.name);}
-+function genericArity(n){return n?.namedChildren.find(c=>c.type==='type_parameter_list')?.namedChildren.length||0;}
-+function parameters(n){return field(n,'parameters')?.namedChildren.filter(c=>c.type==='parameter')||[];}
-+function canonical(type){return type?.replace(/\s/g,'').replace(/^global::/,'').replace(/^System\.(String|Int32|Int64|Boolean|Double|Single|Decimal|Char|Object)$/,(_,t)=>({String:'string',Int32:'int',Int64:'long',Boolean:'bool',Double:'double',Single:'float',Decimal:'decimal',Char:'char',Object:'object'}[t]));}
-+function literalType(n){if(!n)return null;switch(n.type){case 'string_literal':case 'verbatim_string_literal':case 'interpolated_string_expression':return 'string';case 'character_literal':return 'char';case 'boolean_literal':return 'bool';case 'integer_literal':{const suffix=n.text.match(/[uUlL]+$/)?.[0]?.toLowerCase()||'';return suffix.includes('u')?(suffix.includes('l')?'ulong':'uint'):suffix==='l'?'long':'int';}case 'real_literal':{const suffix=n.text.at(-1).toLowerCase();return suffix==='f'?'float':suffix==='m'?'decimal':'double';}case 'object_creation_expression':return canonical(field(n,'type')?.text);case 'cast_expression':return canonical(field(n,'type')?.text);default:return null;}}
-+function argumentType(argument,caller,call){
-+    const expression=argument.namedChildren.at(-1);const literal=literalType(expression);if(literal)return literal;
-+    if(expression?.type!=='identifier')return null;
-+    const name=expression.text;
-+    // C# variables have a static type. Respect enclosing scope and prior declarations.
-+    for(let scope=call.parent;scope;scope=scope.parent){
-+        const statements=scope.namedChildren.filter(n=>n.endIndex<=call.startIndex&&n.type==='local_declaration_statement');
-+        for(const statement of statements.reverse()){
-+            const declaration=statement.namedChildren.find(n=>n.type==='variable_declaration');
-+            const variable=declaration?.namedChildren.find(n=>n.type==='variable_declarator'&&field(n,'name')?.text===name);
-+            if(variable){const declared=canonical(field(declaration,'type')?.text);return declared==='var'?literalType(variable.namedChildren.at(-1)):declared;}
-+        }
-+        if(scope.type==='method_declaration')break;
-+    }
-+    const parameter=parameters(caller).find(n=>field(n,'name')?.text===name);
-+    return canonical(field(parameter,'type')?.text)||null;
-+}
-+function rankType(actual,expected){
-+    actual=canonical(actual);expected=canonical(expected);if(!actual||!expected)return null;
-+    if(actual===expected)return 0;
-+    const numeric={int:['long','float','double','decimal'],uint:['long','ulong','float','double','decimal'],long:['float','double','decimal'],float:['double']};
-+    if(numeric[actual]?.includes(expected))return 1;
-+    if(expected==='object')return 3;
-+    return null;
-+}
-+function selectGenericOverload(target,arity,ref,context){
-+    if(!target||target.language!=='csharp')return null;
-+    const invocationTree=parse(ref.filePath,context);if(!invocationTree)return null;
-+    const trees=new Map([[ref.filePath,invocationTree]]);
-+    try{
-+        const call=walk(invocationTree.rootNode,n=>n.type==='invocation_expression'&&n.startPosition.row+1===ref.line&&n.startPosition.column===(ref.column??0));
-+        if(!call)return null;
-+        const functionNode=field(call,'function')||call.namedChildren[0];
-+        const generic=functionNode.type==='generic_name'?functionNode:field(functionNode,'name');
-+        const receiver=field(functionNode,'expression');
-+        const receiverTypeArguments=receiver?.type==='generic_name'?receiver.namedChildren.find(n=>n.type==='type_argument_list')?.namedChildren.map(n=>canonical(n.text))||[]:[];
-+        const typeArguments=generic?.namedChildren.find(n=>n.type==='type_argument_list')?.namedChildren.map(n=>canonical(n.text))||[];
-+        if(typeArguments.length!==arity)return null;
-+        const args=field(call,'arguments')?.namedChildren.filter(n=>n.type==='argument')||[];
-+        let caller=call.parent;while(caller&&caller.type!=='method_declaration')caller=caller.parent;
-+        const actual=args.map(n=>argumentType(n,caller,call));
-+        const options=[];
-+        for(const node of context.getNodesByName(target.name).filter(n=>n.language==='csharp'&&n.kind===target.kind&&n.qualifiedName===target.qualifiedName)){
-+            let tree=trees.get(node.filePath);if(!tree){tree=parse(node.filePath,context);if(!tree)continue;trees.set(node.filePath,tree);}
-+            const method=declaration(node,tree);if(genericArity(method)!==arity)continue;
-+            const params=parameters(method);if(params.length!==args.length)continue;
-+            const names=method.namedChildren.find(c=>c.type==='type_parameter_list')?.namedChildren.map(n=>field(n,'name')?.text||n.text)||[];
-+            let owner=method.parent;while(owner&&!['class_declaration','struct_declaration','interface_declaration'].includes(owner.type))owner=owner.parent;
-+            const ownerNames=owner?.namedChildren.find(c=>c.type==='type_parameter_list')?.namedChildren.map(n=>field(n,'name')?.text||n.text)||[];
-+            const expected=params.map(p=>{let type=canonical(field(p,'type')?.text);const i=names.indexOf(type);if(i>=0)return typeArguments[i];const j=ownerNames.indexOf(type);return j>=0&&receiverTypeArguments.length===ownerNames.length?receiverTypeArguments[j]:type;});
-+            // Named/ref/out/params need full binding, so do not guess among overloads.
-+            const exact=params.every((p,i)=>rankType(actual[i],expected[i])===0);
-+            const scores=params.map((p,i)=>rankType(actual[i],expected[i]));
-+            options.push({node,scores,exact});
-+        }
-+        if(options.length===1)return options[0].node;
-+        if(args.some(n=>n.namedChildren.length>1))return null;
-+        if(options.some(o=>o.scores.some(s=>s===null))) {
-+            const exact=options.filter(o=>o.exact);return exact.length===1?exact[0].node:null;
-+        }
-+        const ranked=options.map(o=>({...o,score:o.scores.reduce((a,b)=>a+b,0)})).sort((a,b)=>a.score-b.score);
-+        return ranked.length&&(!ranked[1]||ranked[0].score<ranked[1].score)?ranked[0].node:null;
-+    }finally{for(const tree of trees.values())tree.delete();}
-+}
+     private extractKotlinInfixCall;
++    private extractPythonProtocol;
++    private extractJavaLegacyYield;
+     private extractCall;
+     /**
+      * `new Foo(...)` / `Foo::new(...)` / object_creation_expression —
+@@ -812,4 +814,3 @@
+  * Their nodes/references/errors are merged into the returned result.
+  */
+ export declare function extractFromSource(filePath: string, source: string, language?: Language, frameworkNames?: string[]): ExtractionResult;
+-//# sourceMappingURL=tree-sitter.d.ts.map
+\ No newline at end of file
 diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.js
 --- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.js
 +++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/tree-sitter.js
-@@ -1056,6 +1056,7 @@
+@@ -1056,6 +1056,8 @@
          if (!this.extractor)
              return;
          const nodeType = node.type;
++        this.extractPythonProtocol(node);
 +        this.extractJavaLegacyYield(node);
          let skipChildren = false;
          // Language-specific custom visitor hook
          if (this.extractor.visitNode) {
-@@ -1501,6 +1502,15 @@
+@@ -1501,6 +1503,15 @@
                  endLine = body.endPosition.row + 1;
              }
          }
@@ -508,7 +205,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
          const newNode = {
              id,
              kind,
-@@ -1508,10 +1518,10 @@
+@@ -1508,10 +1519,10 @@
              qualifiedName: this.buildQualifiedName(name),
              filePath: this.filePath,
              language: this.language,
@@ -523,7 +220,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
              updatedAt: Date.now(),
              ...extra,
          };
-@@ -1524,6 +1534,19 @@
+@@ -1524,6 +1535,20 @@
              newNode.decorators = [...(newNode.decorators ?? []), ...mods];
          }
          this.nodes.push(newNode);
@@ -533,17 +230,18 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
 +            const pending = (parameters?.namedChildren || []).map(p => p.childForFieldName('default_type')).filter(Boolean);
 +            while (pending.length) {
 +                const type = pending.pop();
-+                if (type.type === 'type_identifier' && !declared.has(type.text)) this.unresolvedReferences.push({
-+                    fromNodeId: id, referenceName: type.text, referenceKind: 'references',
-+                    line: type.startPosition.row + 1, column: type.startPosition.column
-+                });
++                if (type.type === 'type_identifier' && !declared.has(type.text))
++                    this.unresolvedReferences.push({
++                        fromNodeId: id, referenceName: type.text, referenceKind: 'references',
++                        line: type.startPosition.row + 1, column: type.startPosition.column
++                    });
 +                pending.push(...type.namedChildren);
 +            }
 +        }
          // Add containment edge from parent
          if (this.nodeStack.length > 0) {
              const parentId = this.nodeStack[this.nodeStack.length - 1];
-@@ -4076,6 +4099,25 @@
+@@ -4076,6 +4101,51 @@
          this.unresolvedReferences.push({
              fromNodeId: callerId,
              referenceName: receiver && receiver !== 'this' && receiver !== 'super' ? `${receiver}.${name}` : name,
@@ -552,41 +250,68 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
 +            column: node.startPosition.column,
 +        });
 +    }
++    extractPythonProtocol(node) {
++        if (this.language !== 'python' || this.nodeStack.length === 0)
++            return;
++        const caller = this.nodeStack[this.nodeStack.length - 1];
++        const emit = (tag) => this.unresolvedReferences.push({ fromNodeId: caller, referenceName: '@python:' + tag + ':' + node.endIndex, referenceKind: 'calls', line: node.startPosition.row + 1, column: node.startPosition.column });
++        if (node.type === 'attribute') {
++            if (node.parent?.type === 'assignment' && node.parent.childForFieldName('left')?.id === node.id)
++                return;
++            if (['delete_statement', 'augmented_assignment'].includes(node.parent?.type || ''))
++                return;
++            emit('attribute');
++        }
++        else if (node.type === 'call')
++            emit('callable');
++        else if (node.type === 'with_item') {
++            const statement = node.parent?.parent;
++            const asyncContext = statement?.children.some(child => child.type === 'async') ?? false;
++            emit(asyncContext ? 'async-enter' : 'with-enter');
++            emit(asyncContext ? 'async-exit' : 'with-exit');
++        }
++    }
 +    extractJavaLegacyYield(node) {
-+        if (this.language !== 'java' || node.type !== 'yield_statement') return;
++        if (this.language !== 'java' || node.type !== 'yield_statement')
++            return;
 +        const text = (0, tree_sitter_helpers_1.getNodeText)(node, this.source).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, ' ');
-+        if (!/^yield\s*\([\s\S]*\)\s*;$/.test(text)) return;
++        if (!/^yield\s*\([\s\S]*\)\s*;$/.test(text))
++            return;
 +        // A switch expression owns yield statements until a new callable scope.
 +        for (let parent = node.parent; parent; parent = parent.parent) {
-+            if (parent.type === 'switch_expression' && !['block', 'if_statement', 'while_statement', 'for_statement', 'enhanced_for_statement', 'labeled_statement', 'do_statement', 'switch_block_statement_group'].includes(parent.parent?.type)) return;
-+            if (['method_declaration', 'constructor_declaration', 'lambda_expression'].includes(parent.type)) break;
++            if (parent.type === 'switch_expression' && !['block', 'if_statement', 'while_statement', 'for_statement', 'enhanced_for_statement', 'labeled_statement', 'do_statement', 'switch_block_statement_group'].includes(parent.parent?.type || ''))
++                return;
++            if (['method_declaration', 'constructor_declaration', 'lambda_expression'].includes(parent.type))
++                break;
 +        }
 +        const callerId = this.nodeStack[this.nodeStack.length - 1];
-+        if (!callerId) return;
++        if (!callerId)
++            return;
 +        this.unresolvedReferences.push({
 +            fromNodeId: callerId,
 +            referenceName: 'yield',
              referenceKind: 'calls',
              line: node.startPosition.row + 1,
              column: node.startPosition.column,
-@@ -5581,7 +5623,7 @@
+@@ -5581,7 +5651,7 @@
                  const child = n.namedChild(i);
                  if (!child)
                      continue;
 -                if (child.type === 'call_expression') {
-+                if (child.type === 'call_expression' || (this.language === 'python' && child.type === 'call')) {
++                if ((child.type === 'call_expression' || (this.language === 'python' && child.type === 'call'))) {
                      const fn = (0, tree_sitter_helpers_1.getChildByField)(child, 'function') ?? child.namedChild(0);
                      if (fn)
                          target = fn;
-@@ -5590,6 +5632,7 @@
+@@ -5589,7 +5659,7 @@
+                         break;
                  }
                  if (child.type === 'identifier' ||
-                     child.type === 'member_expression' ||
-+                    (this.language === 'python' && child.type === 'attribute') ||
+-                    child.type === 'member_expression' ||
++                    child.type === 'member_expression' || (this.language === 'python' && child.type === 'attribute') ||
                      child.type === 'scoped_identifier' ||
                      child.type === 'navigation_expression' ||
                      child.type === 'user_type' || // swift attribute → user_type (`@Argument`)
-@@ -5605,7 +5648,7 @@
+@@ -5605,7 +5675,7 @@
              if (lt > 0)
                  name = name.slice(0, lt);
              const lastDot = Math.max(name.lastIndexOf('.'), name.lastIndexOf('::'));
@@ -595,51 +320,1691 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/
                  name = name.slice(lastDot + 1).replace(/^[:.]/, '');
              name = name.trim();
              if (!name)
-@@ -5933,6 +5976,7 @@
+@@ -5933,6 +6003,8 @@
              return;
          const visitForCallsAndStructure = (node) => {
              const nodeType = node.type;
++            this.extractPythonProtocol(node);
 +            this.extractJavaLegacyYield(node);
              // A function-like macro defined inside a body is still a macro (#1838).
              if ((this.language === 'c' || this.language === 'cpp') && nodeType === 'preproc_function_def') {
                  this.visitNode(node);
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/kernel/index.js
-@@ -183,7 +183,11 @@
-  * languages keep the decoded path).
+@@ -6343,6 +6415,29 @@
+                 for (const arg of child.namedChildren) {
+                     if (arg.type === 'identifier' || arg.type === 'attribute') {
+                         const name = (0, tree_sitter_helpers_1.getNodeText)(arg, this.source);
++                        // Binding dependencies remain references, never fabricated extends-to-variable edges.
++                        let count = 1;
++                        if (arg.type === 'identifier') {
++                            let root = node;
++                            while (root.parent)
++                                root = root.parent;
++                            const pending = [root];
++                            let definitions = 0;
++                            while (pending.length) {
++                                const child = pending.pop();
++                                if (child.startIndex >= node.startIndex)
++                                    continue;
++                                if (child.type === 'assignment' && child.childForFieldName('left')?.text === name)
++                                    definitions++;
++                                pending.push(...child.namedChildren);
++                            }
++                            count = Math.max(1, definitions);
++                        }
++                        for (let i = 0; i < count; i++)
++                            this.unresolvedReferences.push({
++                                fromNodeId: classId, referenceName: '@python:base-binding:' + i + ':' + name,
++                                referenceKind: 'references', line: arg.startPosition.row + 1, column: arg.startPosition.column
++                            });
+                         this.unresolvedReferences.push({
+                             fromNodeId: classId,
+                             referenceName: name,
+@@ -7559,4 +7654,3 @@
+     }
+     return result;
+ }
+-//# sourceMappingURL=tree-sitter.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/index.js
+@@ -760,6 +760,7 @@
+      * Uses a mutex to prevent concurrent indexing operations.
+      */
+     async sync(options = {}) {
++        await require('./extraction/grammars').loadGrammarsForLanguages(['python', 'java', 'csharp']);
+         return this.indexMutex.withLock(async () => {
+             try {
+                 this.fileLock.acquire();
+@@ -967,6 +968,10 @@
+                         console.error(`[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${result.definitionDelta.length} changed names, ${rebound} edges re-opened)`);
+                     }
+                 }
++                if (result.filesAdded + result.filesModified + result.filesRemoved > 0) {
++                    this.queries.refreshSemanticReferences();
++                    this.resolver.clearCaches();
++                }
+                 // Orphan sweep (#1187). A resolution pass that dies mid-run — the #850
+                 // daemon liveness watchdog's SIGKILL (#1122), Ctrl-C, a crash — leaves
+                 // the refs it never reached in unresolved_refs, and the git-scoped fast
+@@ -1307,6 +1312,7 @@
+     // continuous reads keep perpetually partial — the WAL then accretes the
+     // whole phase's write volume (22GB on a 4.6GB DB at kernel scale).
+     backpressure, synthesize = true) {
++        await require('./extraction/grammars').loadGrammarsForLanguages(['python', 'java', 'csharp']);
+         return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
+             dbPath: this.db.getPath(),
+             // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
+@@ -2150,4 +2156,3 @@
+ exports.CodeGraph = CodeGraph;
+ // Default export
+ exports.default = CodeGraph;
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.d.ts
+@@ -0,0 +1,10 @@
++export function normalizeCsharpGenericCall(name: any): {
++    name: string;
++} | null;
++export function selectCsharpOverload(target: any, ref: any, context: any): {
++    handled: boolean;
++    target?: undefined;
++} | {
++    handled: boolean;
++    target: any;
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/csharp-generic-call.js
+@@ -0,0 +1,18 @@
++"use strict";
++exports.normalizeCsharpGenericCall = function (name) {
++    let depth = 0, out = "";
++    for (const c of name) {
++        if (c === "<")
++            depth++;
++        else if (c === ">") {
++            if (--depth < 0)
++                return null;
++        }
++        else if (!depth)
++            out += c;
++    }
++    return depth || !name.includes("<") || !/^(?:[\w]+\.)*[\w]+$/.test(out)
++        ? null
++        : { name: out };
++};
++exports.selectCsharpOverload = (target, ref, context) => require("./overload-selection").selectOverload(target, ref, context, "csharp");
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.d.ts
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.d.ts
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.d.ts
+@@ -3,7 +3,7 @@
+  *
+  * Resolves import paths to actual files and symbols.
   */
- function tryKernelExtractRaw(filePath, source, language) {
--    if (!kernelRoutes(language) || POST_PASSES[language])
-+    // Template type ranges are fixed in the WASM extractor; defer these files.
-+    if (!kernelRoutes(language) || POST_PASSES[language]
-+        || (language === 'cpp' && /\btemplate\b/.test(source))
-+        || (language === 'python' && /^[ \t]*@/m.test(source))
-+        || (language === 'java' && /\byield\b/.test(source)))
-         return null;
-     const kernel = (0, loader_1.getKernel)();
-     if (!kernel)
-@@ -248,7 +252,11 @@
-  * only that file's speedup.
+-import { Language } from '../types';
++import { Language, Node } from '../types';
+ import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
+ export declare function isNixPathImportRef(ref: UnresolvedRef): boolean;
+ /** Drop the per-context memo tables (see ReferenceResolver.clearCaches). */
+@@ -117,6 +117,7 @@
   */
- function tryKernelExtract(filePath, source, language) {
--    if (!kernelRoutes(language))
-+    // Template type ranges are fixed in the WASM extractor; defer these files.
-+    if (!kernelRoutes(language)
-+        || (language === 'cpp' && /\btemplate\b/.test(source))
-+        || (language === 'python' && /^[ \t]*@/m.test(source))
-+        || (language === 'java' && /\byield\b/.test(source)))
-         return null;
-     const kernel = (0, loader_1.getKernel)();
-     if (!kernel)
-diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
---- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
-+++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/extraction/grammars.js
-@@ -136,6 +136,7 @@
-     '.cc': 'cpp',
-     '.cxx': 'cpp',
-     '.hpp': 'cpp',
-+    '.hh': 'cpp',
-     '.hxx': 'cpp',
-     '.cs': 'csharp',
-     // ASP.NET Razor / Blazor markup — custom RazorExtractor (links @model/@inject/
+ export declare function resolvePhpQualifiedClassRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined;
+ export declare function resolveViaImport(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null;
++export declare function findPythonModuleFile(mod: string, context: ResolutionContext, excludeFilePath: string): Node | null;
+ /**
+  * Is `name`, as used in `ref`'s file, bound by an import whose module lives
+  * OUTSIDE the repository?
+@@ -147,4 +148,4 @@
+  * FQN/module matchers), so there is no trustworthy oracle to consult here.
+  */
+ export declare function isBoundToOutOfRepoImport(ref: UnresolvedRef, context: ResolutionContext): boolean;
+-//# sourceMappingURL=import-resolver.d.ts.map
+\ No newline at end of file
++export declare function resolvePythonModuleValue(ref: UnresolvedRef, source: string, member: string, context: ResolutionContext): Node | undefined;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/import-resolver.js
+@@ -54,7 +54,9 @@
+ exports.isJsPathImportRef = isJsPathImportRef;
+ exports.resolvePhpQualifiedClassRef = resolvePhpQualifiedClassRef;
+ exports.resolveViaImport = resolveViaImport;
++exports.findPythonModuleFile = findPythonModuleFile;
+ exports.isBoundToOutOfRepoImport = isBoundToOutOfRepoImport;
++exports.resolvePythonModuleValue = resolvePythonModuleValue;
+ const fs = __importStar(require("fs"));
+ const path = __importStar(require("path"));
+ const path_aliases_1 = require("./path-aliases");
+@@ -1697,6 +1699,11 @@
+     // submodule (a file), not a symbol, so the generic symbol lookup below would
+     // search the *package* for `certs` instead of looking inside the module.
+     if (ref.language === 'python') {
++        const receiver = ref.referenceName.split('.')[0];
++        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, context);
++        const dynamicResult = dynamicModule ? resolvePythonModuleMember(ref, [{ localName: receiver, source: dynamicModule, isNamespace: true, isDefault: false, exportedName: '*' }], context) : null;
++        if (dynamicResult)
++            return { ...dynamicResult, metadata: { semanticDependency: true } };
+         const pyResult = resolvePythonModuleMember(ref, imports, context);
+         if (pyResult)
+             return pyResult;
+@@ -2728,4 +2735,7 @@
+     }
+     return false;
+ }
+-//# sourceMappingURL=import-resolver.js.map
+\ No newline at end of file
++function resolvePythonModuleValue(ref, source, member, context) {
++    const file = resolveImportPath(source, ref.filePath, 'python', context) ?? findPythonModuleFile(source, context, ref.filePath)?.filePath;
++    return file ? pythonModuleSymbol(file, member, context, 0) : undefined;
++}
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/index.js
+@@ -454,6 +454,8 @@
+         // same stable window as the caches above — drop them together.
+         if (this.context) {
+             (0, import_resolver_1.clearImportResolverMemos)(this.context);
++            require('./python-dynamic-module').clearContext(this.context);
++            require('./overload-selection').clearContext(this.context);
+             (0, name_matcher_1.clearNameMatcherMemos)(this.context);
+             (0, cpp_macro_visibility_1.clearCppMacroVisibility)(this.context);
+             (0, swift_type_visibility_1.clearSwiftTypeVisibility)(this.context);
+@@ -1032,6 +1034,14 @@
+         const candidate = (0, type_parameters_1.gateTypeParameter)((0, swift_type_visibility_1.gateSwiftTypeTarget)(this.gateTargetKind(this.resolveOneInner(ref), ref), ref, this.context), ref, this.context);
+         const scoped = this.gateRustScope(candidate, ref);
+         const resolved = this.gateSuperSelfCall(scoped?.resolvedBy === 'framework' ? this.gateFrameworkLanguage(scoped, ref) : this.gateLanguage(scoped, ref), ref);
++        if (resolved && ref.referenceKind === 'calls' && ['java', 'csharp'].includes(ref.language)) {
++            const target = this.nodeById(resolved.targetNodeId);
++            const selected = ref.language === 'java'
++                ? require('./java-overload').selectJavaOverload(target, ref, this.context)
++                : require('./csharp-generic-call').selectCsharpOverload(target, ref, this.context);
++            if (selected.handled)
++                return selected.target ? { ...resolved, targetNodeId: selected.target.id, metadata: { ...resolved.metadata, semanticDependency: true } } : null;
++        }
+         if (!resolved || ref.referenceKind !== 'calls')
+             return resolved;
+         const target = this.nodeById(resolved.targetNodeId);
+@@ -1049,6 +1059,28 @@
+         }, ref);
+     }
+     resolveOneInner(ref) {
++        if (ref.language === 'python' && ref.referenceKind === 'decorates') {
++            const target = require('./python-dynamic-module').pythonDecoratorTarget(ref, this.context);
++            if (target)
++                return { original: ref, targetNodeId: target, confidence: 0.9, resolvedBy: 'import' };
++        }
++        if (ref.language === 'python' && ref.referenceName.startsWith('@python:'))
++            return require('./python-protocol').resolvePythonProtocol(ref, this.context);
++        if (ref.language === 'python' && ['extends', 'implements'].includes(ref.referenceKind)) {
++            const base = require('./python-protocol').resolvePythonBase(ref, this.context);
++            if (base)
++                return base;
++        }
++        if (ref.language === 'csharp' && ref.referenceKind === 'calls' && ref.referenceName.includes('<')) {
++            const normalized = require('./csharp-generic-call').normalizeCsharpGenericCall(ref.referenceName);
++            if (normalized)
++                return this.resolveOneInner({ ...ref, referenceName: normalized.name });
++        }
++        if (ref.language === 'java' && ['extends', 'implements'].includes(ref.referenceKind)) {
++            const name = require('./java-base-type').javaBaseType(ref, this.context);
++            if (name && name !== ref.referenceName)
++                return this.resolveOneInner({ ...ref, referenceName: name });
++        }
+         // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
+         // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
+         if ((0, cpp_constructor_1.isCppConstructorRef)(ref))
+@@ -1370,6 +1402,7 @@
+                     // tooling label "callback registration" and lets validation diff
+                     // exactly the edges this feature added.
+                     ...(ref.original.referenceKind === 'function_ref' ? { fnRef: true } : {}),
++                    ...(ref.original.referenceName.startsWith('@python:') ? { pythonRelation: ref.original.referenceName.split(':')[1], inferred: true } : {}),
+                 },
+             }));
+         });
+@@ -2272,6 +2305,9 @@
+      * serve; anything else stays a silent miss rather than a wrong edge.
+      */
+     isPythonProjectModule(ref, receiver) {
++        const dynamicModule = require('./python-dynamic-module').pythonDynamicModule(ref, receiver, this.context);
++        if (dynamicModule && require('./import-resolver').findPythonModuleFile(dynamicModule, this.context, ref.filePath))
++            return true;
+         for (const imp of this.context.getImportMappings(ref.filePath, ref.language)) {
+             if (imp.localName !== receiver)
+                 continue;
+@@ -2284,7 +2320,7 @@
+                 : imp.source.endsWith('.')
+                     ? `${imp.source}${imp.exportedName}`
+                     : `${imp.source}.${imp.exportedName}`;
+-            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context)) {
++            if ((0, import_resolver_1.resolveImportPath)(specifier, ref.filePath, ref.language, this.context) || require('./import-resolver').findPythonModuleFile(specifier, this.context, ref.filePath)) {
+                 return true;
+             }
+         }
+@@ -2957,4 +2993,3 @@
+     resolver.initialize();
+     return resolver;
+ }
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.d.ts
+@@ -0,0 +1 @@
++export function javaBaseType(ref: any, context: any): any;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-base-type.js
+@@ -0,0 +1,28 @@
++"use strict";
++exports.javaBaseType = function (ref, context) {
++    if (!ref.referenceName.includes("<"))
++        return null;
++    const { model, find } = require("./overload-selection"), m = model(ref.filePath, "java", context);
++    if (!m)
++        return null;
++    const parent = find(m.tree.rootNode, (n) => ["generic_type", "scoped_type_identifier"].includes(n.type) &&
++        n.startPosition.row + 1 === ref.line &&
++        n.startPosition.column === ref.column &&
++        n.text === ref.referenceName);
++    if (!parent)
++        return null;
++    function name(n) {
++        if (n.type === "type_identifier" || n.type === "identifier")
++            return n.text;
++        if (n.type === "generic_type")
++            return name(n.namedChildren[0]);
++        if (n.type === "scoped_type_identifier")
++            return n.namedChildren
++                .filter((c) => c.type !== "type_arguments")
++                .map(name)
++                .filter(Boolean)
++                .join(".");
++        return null;
++    }
++    return name(parent);
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.d.ts
+@@ -0,0 +1,7 @@
++export function selectJavaOverload(target: any, ref: any, context: any): {
++    handled: boolean;
++    target?: undefined;
++} | {
++    handled: boolean;
++    target: any;
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/java-overload.js
+@@ -0,0 +1,2 @@
++"use strict";
++exports.selectJavaOverload = (target, ref, context) => require("./overload-selection").selectOverload(target, ref, context, "java");
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.d.ts
+@@ -0,0 +1,11 @@
++export function clearContext(context: any): void;
++export function selectOverload(target: any, ref: any, context: any, language: any): {
++    handled: boolean;
++    target?: undefined;
++} | {
++    handled: boolean;
++    target: any;
++};
++export function model(file: any, language: any, context: any): any;
++export function find(root: any, predicate: any): any;
++export function field(n: any, k: any): any;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/overload-selection.js
+@@ -0,0 +1,349 @@
++"use strict";
++// Shared AST plumbing, with language-specific applicability rules. No execution.
++const caches = new WeakMap();
++const field = (n, k) => n?.childForFieldName(k);
++function model(file, language, context) {
++    let cache = caches.get(context);
++    if (!cache)
++        caches.set(context, (cache = new Map()));
++    const source = context.readFile(file);
++    if (!source)
++        return null;
++    const id = language + "\0" + file, old = cache.get(id);
++    if (old?.source === source)
++        return old;
++    const parser = require("../extraction/grammars").getParser(language);
++    if (!parser)
++        return null;
++    const tree = parser.parse(source);
++    if (tree.rootNode.hasError) {
++        tree.delete();
++        return null;
++    }
++    if (old)
++        old.tree.delete();
++    if (cache.size >= 64) {
++        for (const m of cache.values())
++            m.tree.delete();
++        cache.clear();
++    }
++    const value = { source, tree };
++    cache.set(id, value);
++    return value;
++}
++function find(root, predicate) {
++    const pending = [root];
++    while (pending.length) {
++        const n = pending.pop();
++        if (predicate(n))
++            return n;
++        pending.push(...n.namedChildren);
++    }
++    return null;
++}
++function canonical(type, language) {
++    if (!type)
++        return null;
++    let t = type.replace(/\s/g, "");
++    if (language === "java")
++        return t.replace(/^java\.lang\./, "");
++    return t
++        .replace(/^global::/, "")
++        .replace(/^System\.(String|Int32|Int64|Boolean|Double|Single|Decimal|Char|Object)$/, (_, n) => ({
++        String: "string",
++        Int32: "int",
++        Int64: "long",
++        Boolean: "bool",
++        Double: "double",
++        Single: "float",
++        Decimal: "decimal",
++        Char: "char",
++        Object: "object",
++    })[n]);
++}
++function literal(n, language) {
++    if (!n)
++        return null;
++    const t = n.type;
++    if ([
++        "string_literal",
++        "verbatim_string_literal",
++        "interpolated_string_expression",
++    ].includes(t))
++        return language === "java" ? "String" : "string";
++    if (t === "character_literal")
++        return "char";
++    if (["true", "false", "boolean_literal"].includes(t))
++        return language === "java" ? "boolean" : "bool";
++    if (t === "null_literal")
++        return "null";
++    if (/integer_literal$/.test(t)) {
++        const s = n.text.match(/[uUlL]+$/)?.[0].toLowerCase() || "";
++        return s.includes("u")
++            ? s.includes("l")
++                ? "ulong"
++                : "uint"
++            : s === "l"
++                ? "long"
++                : "int";
++    }
++    if (/floating_point_literal$/.test(t) || t === "real_literal") {
++        const s = n.text.at(-1).toLowerCase();
++        return s === "f" ? "float" : s === "m" ? "decimal" : "double";
++    }
++    if ([
++        "object_creation_expression",
++        "cast_expression",
++        "array_creation_expression",
++    ].includes(t)) {
++        const type = canonical(field(n, "type")?.text, language);
++        return (type &&
++            (t === "array_creation_expression" && !type.endsWith("[]")
++                ? type + "[]"
++                : type));
++    }
++    if (t === "unary_expression")
++        return literal(n.namedChildren.at(-1), language);
++    return null;
++}
++function parameters(n) {
++    return (field(n, "parameters")?.namedChildren || []).filter((p) => ["parameter", "formal_parameter", "spread_parameter"].includes(p.type));
++}
++function parameterType(n, language) {
++    if (!n)
++        return null;
++    let type = canonical(field(n, "type")?.text, language);
++    if (!type) {
++        const child = n.namedChildren.find((c) => !["modifiers", "variable_declarator", "identifier"].includes(c.type));
++        type = canonical(child?.text, language);
++    }
++    if (language === "java" &&
++        n.namedChildren.some((c) => c.type === "dimensions"))
++        type += "[]";
++    return type;
++}
++function declaration(node, tree, language) {
++    return find(tree.rootNode, (n) => n.type === "method_declaration" &&
++        field(n, "name")?.text === node.name &&
++        n.startPosition.row + 1 >= node.startLine &&
++        n.startPosition.row + 1 <= node.startLine + 8 &&
++        n.endPosition.row + 1 === node.endLine);
++}
++function actualType(n, call, language) {
++    const known = literal(n, language);
++    if (known)
++        return known;
++    if (n?.type !== "identifier")
++        return null;
++    const name = n.text;
++    for (let scope = call.parent; scope; scope = scope.parent) {
++        const statements = scope.namedChildren.filter((s) => s.endIndex <= call.startIndex &&
++            ["local_variable_declaration", "local_declaration_statement"].includes(s.type));
++        for (const statement of statements.reverse()) {
++            const decl = statement.type === "local_declaration_statement"
++                ? statement.namedChildren.find((s) => s.type === "variable_declaration")
++                : statement;
++            const variable = decl?.namedChildren.find((s) => s.type === "variable_declarator" && field(s, "name")?.text === name);
++            if (variable) {
++                let type = canonical(field(decl, "type")?.text, language);
++                if (variable.namedChildren.some((c) => c.type === "dimensions"))
++                    type += "[]";
++                return type === "var"
++                    ? literal(field(variable, "value") || variable.namedChildren.at(-1), language)
++                    : type;
++            }
++        }
++        if (scope.type === "method_declaration") {
++            const p = parameters(scope).find((p) => field(p, "name")?.text === name ||
++                p.namedChildren.at(-1)?.text === name);
++            return parameterType(p, language);
++        }
++        if (["lambda_expression", "constructor_declaration"].includes(scope.type))
++            return null;
++    }
++    return null;
++}
++function conversion(a, b, language) {
++    if (!a || !b)
++        return false;
++    if (a === b)
++        return true;
++    if (a === "null")
++        return !["byte", "sbyte", "short", "ushort", "char", "int", "uint", "long", "ulong", "float", "double", "decimal", "boolean", "bool"].includes(b);
++    const numeric = language === "java"
++        ? {
++            byte: ["short", "int", "long", "float", "double"],
++            short: ["int", "long", "float", "double"],
++            char: ["int", "long", "float", "double"],
++            int: ["long", "float", "double"],
++            long: ["float", "double"],
++            float: ["double"],
++        }
++        : {
++            sbyte: ["short", "int", "long", "float", "double", "decimal"],
++            byte: [
++                "short",
++                "ushort",
++                "int",
++                "uint",
++                "long",
++                "ulong",
++                "float",
++                "double",
++                "decimal",
++            ],
++            short: ["int", "long", "float", "double", "decimal"],
++            ushort: [
++                "int",
++                "uint",
++                "long",
++                "ulong",
++                "float",
++                "double",
++                "decimal",
++            ],
++            char: [
++                "ushort",
++                "int",
++                "uint",
++                "long",
++                "ulong",
++                "float",
++                "double",
++                "decimal",
++            ],
++            int: ["long", "float", "double", "decimal"],
++            uint: ["long", "ulong", "float", "double", "decimal"],
++            long: ["float", "double", "decimal"],
++            ulong: ["float", "double", "decimal"],
++            float: ["double"],
++        };
++    return numeric[a]?.includes(b) || false;
++}
++function genericNames(n) {
++    return (n?.namedChildren
++        .find((c) => c.type === "type_parameter_list" || c.type === "type_parameters")
++        ?.namedChildren.map((c) => field(c, "name")?.text || c.namedChildren[0]?.text || c.text) || []);
++}
++function selectOverload(target, ref, context, language) {
++    if (!target ||
++        target.language !== language ||
++        !["function", "method"].includes(target.kind))
++        return { handled: false };
++    const peers = context
++        .getNodesByName(target.name)
++        .filter((n) => n.language === language &&
++        n.kind === target.kind &&
++        n.qualifiedName === target.qualifiedName &&
++        (language !== "java" || n.filePath === target.filePath));
++    if (language === "java" && peers.length === 1)
++        return { handled: false };
++    const source = model(ref.filePath, language, context);
++    if (!source)
++        return { handled: peers.length > 1, target: null };
++    const call = find(source.tree.rootNode, (n) => n.type ===
++        (language === "java" ? "method_invocation" : "invocation_expression") &&
++        n.startPosition.row + 1 === ref.line &&
++        n.startPosition.column === (ref.column ?? 0));
++    if (!call)
++        return { handled: peers.length > 1, target: null };
++    const fn = field(call, "function") || call.namedChildren[0];
++    const generic = language === "java"
++        ? field(call, "type_arguments")
++        : (fn?.type === "generic_name"
++            ? fn
++            : field(fn, "name"))?.namedChildren.find((c) => c.type === "type_argument_list");
++    const typeArguments = (generic?.namedChildren || []).map((n) => canonical(n.text, language));
++    const receiver = language === "csharp" ? field(fn, "expression") : null;
++    const receiverArgs = receiver?.type === "generic_name"
++        ? receiver.namedChildren
++            .find((c) => c.type === "type_argument_list")
++            ?.namedChildren.map((n) => canonical(n.text, language)) || []
++        : [];
++    const rawArgs = field(call, "arguments")?.namedChildren || [], args = language === "csharp"
++        ? rawArgs.filter((n) => n.type === "argument")
++        : rawArgs;
++    if (language === "csharp" && args.some((n) => n.namedChildren.length !== 1))
++        return { handled: true, target: null };
++    const actual = args.map((n) => actualType(language === "csharp" ? n.namedChildren[0] : n, call, language));
++    const options = [];
++    for (const node of peers) {
++        const m = model(node.filePath, language, context);
++        if (!m)
++            return { handled: true, target: null };
++        const method = declaration(node, m.tree, language);
++        if (!method)
++            return { handled: true, target: null };
++        const constraints = method.namedChildren.some(n => n.type === "type_parameter_constraints_clause") ||
++            method.namedChildren.filter(n => n.type === "type_parameters").some(n => n.namedChildren.some(p => p.namedChildren.some(c => c.type === "type_bound")));
++        if (constraints) {
++            options.push({ node, unknown: true });
++            continue;
++        }
++        const ps = parameters(method), names = genericNames(method);
++        if (typeArguments.length && names.length !== typeArguments.length)
++            continue;
++        let owner = method.parent;
++        while (owner &&
++            ![
++                "class_declaration",
++                "struct_declaration",
++                "interface_declaration",
++            ].includes(owner.type))
++            owner = owner.parent;
++        const ownerNames = genericNames(owner);
++        const unsupported = ps.some((p) => p.type === "spread_parameter" ||
++            p.namedChildren.some((c) => c.type === "parameter_modifier") ||
++            /\b(?:params|ref|out|in)\b/.test(p.text.split("=")[0]));
++        if (unsupported) {
++            options.push({ node, unknown: true });
++            continue;
++        }
++        if (ps.length !== args.length) {
++            if (ps.some((p) => p.text.includes("=")))
++                options.push({ node, unknown: true });
++            continue;
++        }
++        const expected = ps.map((p) => {
++            const t = parameterType(p, language), i = names.indexOf(t), j = ownerNames.indexOf(t);
++            return i >= 0
++                ? typeArguments[i] || null
++                : j >= 0
++                    ? receiverArgs[j] || null
++                    : t;
++        });
++        options.push({
++            node,
++            expected,
++            applicable: actual.every((a, i) => conversion(a, expected[i], language)),
++            unknown: actual.some((a) => !a) || expected.some((e) => !e),
++        });
++    }
++    // A unique fixed-arity declaration is identifiable without inventing a
++    // type for an unknown argument. Still reject any known incompatible argument.
++    if (options.length === 1 && options[0].expected) {
++        const only = options[0];
++        if (actual.every((a, i) => !a || !only.expected[i] || conversion(a, only.expected[i], language)))
++            return { handled: true, target: only.node };
++    }
++    if (options.some((o) => o.unknown))
++        return { handled: true, target: null };
++    const applicable = options.filter((o) => o.applicable);
++    if (applicable.length === 1)
++        return { handled: true, target: applicable[0].node };
++    const best = applicable.filter((a) => applicable.every((b) => a === b ||
++        (a.expected.every((t, i) => conversion(t, b.expected[i], language)) &&
++            a.expected.some((t, i) => t !== b.expected[i]))));
++    return { handled: true, target: best.length === 1 ? best[0].node : null };
++}
++exports.selectOverload = selectOverload;
++exports.model = model;
++exports.find = find;
++exports.field = field;
++exports.clearContext = function (context) {
++    const cache = caches.get(context);
++    if (cache)
++        for (const m of cache.values())
++            m.tree.delete();
++    caches.delete(context);
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.d.ts
+@@ -0,0 +1,18 @@
++export function pythonDecoratorTarget(ref: any, context: any): any;
++export function environmentAt(ref: any, context: any): {
++    model: any;
++    env: Map<any, any>;
++    state: {
++        file: any;
++        context: any;
++        depth: number;
++        seen: Set<any>;
++    };
++} | null;
++export function clearContext(context: any): void;
++export function pythonDynamicModule(ref: any, receiver: any, context: any): any;
++export function pythonBindingAt(ref: any, receiver: any, context: any): any;
++export function expr(n: any, env: any, state: any): any;
++export function fileModel(file: any, context: any): any;
++export function methodOnType(id: any, name: any, context: any, seen?: Set<any>): any;
++export function missingAttributeMethod(id: any, attribute: any, context: any): any;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-dynamic-module.js
+@@ -0,0 +1,784 @@
++"use strict";
++// SDK tree-sitter syntax and import mappings; abstract values only, no execution.
++exports.pythonDynamicModule = pythonDynamicModule;
++exports.pythonBindingAt = pythonBindingAt;
++exports.pythonDecoratorTarget = function (ref, context) {
++    const binding = pythonBindingAt(ref, ref.referenceName, context);
++    return binding?.kind === "instance" ? binding.name : null;
++};
++const UNKNOWN = null;
++const CACHE = new WeakMap();
++const METHODS = new WeakMap();
++const MISSING = new WeakMap();
++function field(n, name) {
++    return n?.childForFieldName(name);
++}
++function children(n) {
++    return n?.namedChildren || [];
++}
++function value(kind, name, file) {
++    return { kind, name, file };
++}
++function identical(a, b) {
++    return JSON.stringify(a) === JSON.stringify(b);
++}
++function merge(a, b) {
++    const out = new Map();
++    for (const name of new Set([...a.keys(), ...b.keys()]))
++        out.set(name, identical(a.get(name), b.get(name)) ? a.get(name) : UNKNOWN);
++    return out;
++}
++function fileModel(file, context) {
++    let cache = CACHE.get(context);
++    if (!cache)
++        CACHE.set(context, (cache = new Map()));
++    const source = context.readFile(file);
++    if (!source)
++        return null;
++    const previous = cache.get(file);
++    if (previous?.source === source)
++        return previous;
++    const parser = require("../extraction/grammars").getParser("python");
++    if (!parser)
++        return null;
++    const tree = parser.parse(source);
++    if (tree.rootNode.hasError) {
++        tree.delete();
++        return null;
++    }
++    // Bounded query-local syntax cache: never persist trees across a file change.
++    if (previous)
++        previous.tree.delete();
++    if (cache.size > 128) {
++        for (const model of cache.values())
++            model.tree.delete();
++        cache.clear();
++    }
++    const model = { source, tree, file };
++    cache.set(file, model);
++    return model;
++}
++function literal(n) {
++    if (n?.type !== "string")
++        return null;
++    const text = n.text;
++    const m = /^(['"])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\.*)\1$/.exec(text);
++    return m?.[2] || null;
++}
++function dotted(n) {
++    return n?.text?.replace(/\s+/g, "") || "";
++}
++function nodeValue(node) {
++    if (!node)
++        return UNKNOWN;
++    if (node.kind === "class")
++        return value("class", node.id, node.filePath);
++    if (node.kind === "function" || node.kind === "method")
++        return value("projectFunction", node.id, node.filePath);
++    return UNKNOWN;
++}
++function importedTarget(name, state, n) {
++    const ref = {
++        fromNodeId: "",
++        referenceName: name,
++        referenceKind: "references",
++        filePath: state.file,
++        language: "python",
++        line: n.startPosition.row + 1,
++        column: n.startPosition.column,
++    };
++    const hit = require("./import-resolver").resolveViaImport(ref, state.context);
++    return hit ? state.context.getNodeById(hit.targetNodeId) : null;
++}
++function expr(n, env, state) {
++    if (!n)
++        return UNKNOWN;
++    if (n.type === "identifier") {
++        const binding = env.get(n.text);
++        if (binding?.kind === "localClass") {
++            const nodes = state.context
++                .getNodesByName(binding.name)
++                .filter((x) => x.filePath === state.file &&
++                x.kind === "class" &&
++                x.startLine === binding.line);
++            return nodes.length === 1 ? nodeValue(nodes[0]) : UNKNOWN;
++        }
++        if (binding?.kind === "imported")
++            return nodeValue(importedTarget(binding.name, state, n)) || binding;
++        return binding || UNKNOWN;
++    }
++    if (n.type === "string")
++        return value("literal", n.text);
++    if (n.type === "parenthesized_expression")
++        return expr(children(n)[0], env, state);
++    if (n.type === "subscript") {
++        const slot = env.get("@slot:" + n.text.replace(/\s+/g, ""));
++        if (slot)
++            return slot;
++        const object = expr(field(n, "value"), env, state);
++        // Generic aliases affect annotations, not the identity of the project class.
++        return object?.kind === "class" ? object : UNKNOWN;
++    }
++    if (n.type === "call") {
++        const fn = field(n, "function"), args = children(field(n, "arguments"));
++        const loader = expr(fn, env, state);
++        if (loader?.kind === "loader" && args.length === 1) {
++            const specifier = literal(args[0]);
++            return specifier && !specifier.startsWith(".")
++                ? value("module", specifier)
++                : UNKNOWN;
++        }
++        if (loader?.kind === "class")
++            return {
++                ...value("instance", loader.name, loader.file),
++                allocation: state.file + ":" + n.startIndex,
++            };
++        if ((loader?.kind === "function" || loader?.kind === "projectFunction") &&
++            args.length === 0)
++            return invoke(loader, state, null);
++        if (loader?.kind === "instance") {
++            const method = methodOnType(loader.name, "__call__", state.context);
++            return method
++                ? invoke(value("projectFunction", method.id, method.filePath), state, loader)
++                : UNKNOWN;
++        }
++        return UNKNOWN;
++    }
++    if (n.type === "attribute") {
++        const object = expr(field(n, "object"), env, state), attr = field(n, "attribute")?.text;
++        if (object?.kind === "importlib" && attr === "import_module")
++            return value("loader", "import_module");
++        if (object?.kind === "imported")
++            return nodeValue(importedTarget(object.name + "." + attr, state, n));
++        if (object?.kind === "module") {
++            const ref = {
++                fromNodeId: "",
++                referenceName: object.name + "." + attr,
++                referenceKind: "references",
++                filePath: state.file,
++                language: "python",
++                line: n.startPosition.row + 1,
++                column: n.startPosition.column,
++            };
++            const hit = require("./import-resolver").resolvePythonModuleValue?.(ref, object.name, attr, state.context);
++            return nodeValue(hit);
++        }
++        if (object?.kind === "instance") {
++            const fieldKey = "@field:" + (object.allocation || object.name) + ":" + attr;
++            if (env.has(fieldKey))
++                return env.get(fieldKey);
++            const missing = missingAttributeMethod(object.name, attr, state.context);
++            if (missing)
++                return invoke(value("projectFunction", missing.id, missing.filePath), state, object);
++        }
++    }
++    return UNKNOWN;
++}
++function invoke(loader, state, self) {
++    if (state.depth >= 12)
++        return UNKNOWN;
++    const node = loader.kind === "projectFunction"
++        ? state.context.getNodeById(loader.name)
++        : null;
++    const file = node?.filePath || loader.file, name = node?.name || loader.name;
++    const token = file + "\0" + (node?.id || name);
++    if (state.seen.has(token))
++        return UNKNOWN;
++    const fm = fileModel(file, state.context), definition = node ? findCallable(fm, node) : findDefinition(fm, name);
++    if (!definition)
++        return UNKNOWN;
++    const seen = new Set(state.seen);
++    seen.add(token);
++    const next = { ...state, file, seen, depth: state.depth + 1, self };
++    return runFunction(definition, globalEnvironment(fm, next), next, null)
++        .returned;
++}
++function findCallable(model, node) {
++    if (!model)
++        return null;
++    const pending = [model.tree.rootNode];
++    while (pending.length) {
++        const n = pending.pop();
++        if (n.type === "function_definition" &&
++            field(n, "name")?.text === node.name &&
++            n.startPosition.row + 1 === node.startLine)
++            return n;
++        pending.push(...children(n));
++    }
++    return null;
++}
++function classBases(type, context) {
++    const model = fileModel(type.filePath, context);
++    if (!model)
++        return [];
++    const pending = [model.tree.rootNode];
++    let declaration;
++    while (pending.length) {
++        const n = pending.pop();
++        if (n.type === "class_definition" &&
++            field(n, "name")?.text === type.name &&
++            n.startPosition.row + 1 === type.startLine) {
++            declaration = n;
++            break;
++        }
++        pending.push(...children(n));
++    }
++    if (!declaration)
++        return [];
++    const state = { file: type.filePath, context, depth: 0, seen: new Set() }, env = new Map();
++    runBlock(model.tree.rootNode, env, state, {
++        line: type.startLine,
++        column: type.startColumn || 0,
++    });
++    return children(field(declaration, "superclasses"))
++        .map((n) => expr(n, env, state))
++        .filter((v) => v?.kind === "class")
++        .map((v) => context.getNodeById(v.name))
++        .filter(Boolean);
++}
++function methodOnType(id, name, context, seen = new Set()) {
++    let memo = METHODS.get(context);
++    if (!memo)
++        METHODS.set(context, (memo = new Map()));
++    const token = id + "\0" + name;
++    if (memo.has(token))
++        return memo.get(token);
++    const answer = methodOnTypeUncached(id, name, context, seen);
++    memo.set(token, answer);
++    return answer;
++}
++function methodOnTypeUncached(id, name, context, seen) {
++    if (seen.has(id))
++        return null;
++    seen.add(id);
++    const type = context.getNodeById(id);
++    if (!type)
++        return null;
++    const own = context
++        .getNodesByName(name)
++        .filter((n) => n.filePath === type.filePath &&
++        n.qualifiedName === type.qualifiedName + "::" + name &&
++        ["method", "function"].includes(n.kind));
++    if (own.length === 1)
++        return own[0];
++    if (own.length > 1)
++        return null;
++    const bases = classBases(type, context);
++    if (bases.length !== 1)
++        return null;
++    return methodOnType(bases[0].id, name, context, seen);
++}
++function declaredAttribute(type, attribute, context, seen = new Set()) {
++    if (seen.has(type.id))
++        return true;
++    seen.add(type.id);
++    const fm = fileModel(type.filePath, context);
++    if (!fm)
++        return true;
++    const pending = [fm.tree.rootNode];
++    let declaration;
++    while (pending.length) {
++        const n = pending.pop();
++        if (n.type === "class_definition" &&
++            field(n, "name")?.text === type.name &&
++            n.startPosition.row + 1 === type.startLine) {
++            declaration = n;
++            break;
++        }
++        pending.push(...children(n));
++    }
++    if (!declaration)
++        return true;
++    const body = [field(declaration, "body")];
++    while (body.length) {
++        const n = body.pop();
++        if (!n)
++            continue;
++        if (["class_definition", "function_definition"].includes(n.type)) {
++            if (field(n, "name")?.text === attribute)
++                return true;
++            continue;
++        }
++        if (n.type === "assignment" && field(n, "left")?.text === attribute)
++            return true;
++        body.push(...children(n));
++    }
++    return classBases(type, context).some((base) => declaredAttribute(base, attribute, context, seen));
++}
++function missingAttributeMethod(id, attribute, context) {
++    let memo = MISSING.get(context);
++    if (!memo)
++        MISSING.set(context, (memo = new Map()));
++    const token = id + "\0" + attribute;
++    if (memo.has(token))
++        return memo.get(token);
++    const answer = missingAttributeUncached(id, attribute, context);
++    memo.set(token, answer);
++    return answer;
++}
++function missingAttributeUncached(id, attribute, context) {
++    const type = context.getNodeById(id);
++    if (!type || methodOnType(id, "__getattribute__", context))
++        return null;
++    const declared = context
++        .getNodesInFile(type.filePath)
++        .some((n) => n.qualifiedName === type.qualifiedName + "::" + attribute) ||
++        declaredAttribute(type, attribute, context);
++    if (declared || methodOnType(id, attribute, context))
++        return null;
++    // Instance assignments (including inherited constructors) can shadow __getattr__.
++    const ctor = methodOnType(id, "__init__", context);
++    if (ctor) {
++        const fm = fileModel(ctor.filePath, context), fn = findCallable(fm, ctor);
++        const pending = fn ? [fn] : [];
++        while (pending.length) {
++            const n = pending.pop();
++            if (n.type === "attribute" &&
++                field(n, "object")?.text === "self" &&
++                field(n, "attribute")?.text === attribute &&
++                n.parent?.type === "assignment" &&
++                field(n.parent, "left")?.id === n.id)
++                return null;
++            pending.push(...children(n));
++        }
++    }
++    return methodOnType(id, "__getattr__", context);
++}
++function findDefinition(model, name) {
++    if (!model)
++        return null;
++    for (const statement of children(model.tree.rootNode)) {
++        const fn = statement.type === "decorated_definition"
++            ? field(statement, "definition")
++            : statement;
++        if (fn?.type === "function_definition" && field(fn, "name")?.text === name)
++            return fn;
++    }
++    return null;
++}
++function importStatement(n, env, state) {
++    // Use SDK's canonical import parser (supports aliases/multiline imports).
++    const mappings = require("./import-resolver").extractImportMappings(state.file, n.text, "python");
++    for (const mapping of mappings) {
++        if (mapping.source === "importlib" &&
++            mapping.exportedName === "import_module")
++            env.set(mapping.localName, value("loader", "import_module"));
++        else if (mapping.source === "importlib" && mapping.isNamespace)
++            env.set(mapping.localName, value("importlib", "importlib"));
++        else
++            env.set(mapping.localName, value("imported", mapping.localName, state.file));
++    }
++}
++function invalidateTargets(n, env) {
++    if (!n)
++        return;
++    if (n.type === "identifier")
++        env.set(n.text, UNKNOWN);
++    else if (n.type === "subscript")
++        env.delete("@slot:" + n.text.replace(/\s+/g, ""));
++    else if (["pattern_list", "tuple_pattern", "list_pattern", "tuple", "list"].includes(n.type))
++        for (const child of children(n))
++            invalidateTargets(child, env);
++}
++function statement(n, env, state, stop) {
++    if (!n)
++        return {};
++    if (stop && n.startPosition.row + 1 > stop.line)
++        return { stopped: true };
++    if (["comment", "pass_statement"].includes(n.type))
++        return {};
++    if (n.type === "decorated_definition")
++        return statement(field(n, "definition"), env, state, stop);
++    if (n.type === "function_definition" || n.type === "class_definition") {
++        const name = field(n, "name")?.text;
++        env.set(name, n.type === "function_definition"
++            ? value("function", name, state.file)
++            : {
++                ...value("localClass", name, state.file),
++                line: n.startPosition.row + 1,
++            });
++        return {};
++    }
++    if (n.type === "import_statement" || n.type === "import_from_statement") {
++        importStatement(n, env, state);
++        return {};
++    }
++    if (n.type === "expression_statement") {
++        for (const child of children(n)) {
++            if (child.type === "assignment") {
++                const left = field(child, "left"), right = field(child, "right");
++                const evaluated = expr(right, env, state);
++                if (left?.type === "identifier") {
++                    env.set(left.text, evaluated);
++                    for (const k of [...env.keys()])
++                        if (k.startsWith("@slot:"))
++                            env.delete(k);
++                }
++                else if (left?.type === "subscript")
++                    env.set("@slot:" + left.text.replace(/\s+/g, ""), evaluated);
++                else if (left?.type === "attribute") {
++                    const object = expr(field(left, "object"), env, state);
++                    if (object?.kind === "instance")
++                        env.set("@field:" +
++                            (object.allocation || object.name) +
++                            ":" +
++                            field(left, "attribute")?.text, evaluated);
++                }
++                else
++                    invalidateTargets(left, env);
++            }
++            else if (child.type === "augmented_assignment" ||
++                child.type === "named_expression")
++                invalidateTargets(field(child, "left") || field(child, "name"), env);
++            else if (child.type === "yield")
++                return {
++                    returned: expr(children(child)[0], env, state),
++                    hasReturn: true,
++                };
++        }
++        return {};
++    }
++    if (n.type === "delete_statement") {
++        for (const child of children(n))
++            invalidateTargets(child, env);
++        return {};
++    }
++    if (n.type === "return_statement")
++        return { returned: expr(children(n)[0], env, state), hasReturn: true };
++    if (n.type === "raise_statement")
++        return { raised: true };
++    if (n.type === "if_statement" || n.type === "elif_clause") {
++        const first = new Map(env), second = new Map(env);
++        const a = runBlock(field(n, "consequence"), first, state, stop);
++        const alternative = field(n, "alternative");
++        const b = alternative
++            ? alternative.type === "elif_clause"
++                ? statement(alternative, second, state, stop)
++                : runBlock(field(alternative, "body") || alternative, second, state, stop)
++            : {};
++        if (a.stopped || b.stopped) {
++            const selected = a.stopped ? first : second;
++            env.clear();
++            for (const entry of selected)
++                env.set(...entry);
++            return { stopped: true };
++        }
++        const joined = merge(first, second);
++        env.clear();
++        for (const entry of joined)
++            env.set(...entry);
++        if (a.hasReturn && b.hasReturn)
++            return {
++                hasReturn: true,
++                returned: identical(a.returned, b.returned) ? a.returned : UNKNOWN,
++            };
++        if (a.hasReturn || b.hasReturn)
++            return { hasReturn: true, returned: UNKNOWN };
++        return {};
++    }
++    if (n.type === "try_statement") {
++        const before = new Map(env), happy = new Map(env);
++        let result = runBlock(field(n, "body"), happy, state, stop);
++        if (result.stopped) {
++            env.clear();
++            for (const entry of happy)
++                env.set(...entry);
++            return result;
++        }
++        const catches = children(n).filter((c) => c.type === "except_clause");
++        for (const clause of catches) {
++            const failed = new Map(before);
++            const branch = runBlock(field(clause, "body") || clause, failed, state, stop);
++            const joined = merge(happy, failed);
++            happy.clear();
++            for (const entry of joined)
++                happy.set(...entry);
++            if (branch.hasReturn || result.hasReturn)
++                result = { hasReturn: true, returned: UNKNOWN };
++        }
++        const finallyNode = children(n).find((c) => c.type === "finally_clause");
++        if (finallyNode) {
++            const ending = runBlock(field(finallyNode, "body") || finallyNode, happy, state, stop);
++            if (ending.hasReturn || ending.stopped || ending.raised)
++                result = ending;
++        }
++        env.clear();
++        for (const entry of happy)
++            env.set(...entry);
++        return result;
++    }
++    if ([
++        "for_statement",
++        "while_statement",
++        "with_statement",
++        "match_statement",
++    ].includes(n.type)) {
++        // Zero or multiple iterations/exceptional entry: only unchanged bindings survive.
++        const branch = new Map(env);
++        invalidateTargets(field(n, "left") || field(n, "target"), branch);
++        const result = runBlock(field(n, "body"), branch, state, stop);
++        if (result.stopped) {
++            env.clear();
++            for (const entry of branch)
++                env.set(...entry);
++            return result;
++        }
++        const joined = merge(env, branch);
++        env.clear();
++        for (const entry of joined)
++            env.set(...entry);
++        return {};
++    }
++    if (n.type === "global_statement" || n.type === "nonlocal_statement") {
++        for (const child of children(n))
++            invalidateTargets(child, env);
++        return {};
++    }
++    // Unknown statements cannot produce a module binding.
++    return {};
++}
++function runBlock(block, env, state, stop) {
++    const statements = block?.type === "block" || block?.type === "module"
++        ? children(block)
++        : children(block)
++            .filter((c) => c.type === "block")
++            .flatMap(children);
++    for (const n of statements) {
++        if (stop &&
++            n.startPosition.row + 1 === stop.line &&
++            n.startPosition.column >= stop.column)
++            return { stopped: true };
++        const result = statement(n, env, state, stop);
++        if (result.stopped || result.hasReturn || result.raised)
++            return result;
++    }
++    return {};
++}
++function globalEnvironment(model, state) {
++    const env = new Map();
++    runBlock(model.tree.rootNode, env, { ...state, file: model.file }, null);
++    return env;
++}
++function runFunction(fn, global, state, stop, fixtureResolver) {
++    const env = new Map(global);
++    for (const parameter of children(field(fn, "parameters"))) {
++        const name = parameter.type === "identifier"
++            ? parameter.text
++            : field(parameter, "name")?.text;
++        if (name)
++            env.set(name, name === "self" && state.self
++                ? state.self
++                : fixtureResolver?.(name) || UNKNOWN);
++    }
++    const pending = [field(fn, "body")];
++    while (pending.length) {
++        const n = pending.pop();
++        if (!n)
++            continue;
++        if (["function_definition", "class_definition"].includes(n.type)) {
++            const name = field(n, "name")?.text;
++            if (name)
++                env.set(name, UNKNOWN);
++            continue;
++        }
++        if (n.type === "lambda")
++            continue;
++        if (n.type === "import_statement" || n.type === "import_from_statement") {
++            for (const m of require("./import-resolver").extractImportMappings(state.file, n.text, "python"))
++                env.set(m.localName, UNKNOWN);
++        }
++        if (n.type === "assignment") {
++            const left = field(n, "left");
++            if (left?.type === "identifier")
++                env.set(left.text, UNKNOWN);
++        }
++        pending.push(...children(n));
++    }
++    const result = runBlock(field(fn, "body"), env, state, stop);
++    return { ...result, env };
++}
++function pythonBindingAt(ref, receiver, context) {
++    const caller = context.getNodeById?.(ref.fromNodeId);
++    if (!caller)
++        return UNKNOWN;
++    const model = fileModel(ref.filePath, context);
++    if (!model)
++        return UNKNOWN;
++    const state = {
++        file: ref.filePath,
++        context,
++        depth: 0,
++        seen: new Set(),
++        self: null,
++    };
++    const global = globalEnvironment(model, state);
++    if (ref.referenceKind === "decorates") {
++        const env = new Map();
++        runBlock(model.tree.rootNode, env, state, {
++            line: ref.line,
++            column: ref.column ?? 0,
++        });
++        return env.get(receiver) || UNKNOWN;
++    }
++    if (caller.kind === "file" ||
++        ["class", "variable", "constant", "type_alias"].includes(caller.kind)) {
++        const env = new Map();
++        runBlock(model.tree.rootNode, env, state, {
++            line: ref.line,
++            column: ref.column ?? 0,
++        });
++        return env.get(receiver) || UNKNOWN;
++    }
++    let fn = null;
++    const pending = [model.tree.rootNode];
++    while (pending.length) {
++        const n = pending.pop();
++        if (n.type === "function_definition" &&
++            n.startPosition.row + 1 === caller.startLine &&
++            field(n, "name")?.text === caller.name) {
++            fn = n;
++            break;
++        }
++        pending.push(...children(n));
++    }
++    if (!fn)
++        return UNKNOWN;
++    const fixtureResolver = (name) => {
++        if (!caller.name.startsWith("test"))
++            return UNKNOWN;
++        const fixture = fixtureByName(name, ref, context);
++        if (!fixture)
++            return UNKNOWN;
++        const fm = fileModel(fixture.filePath, context), definition = findDefinition(fm, fixture.name);
++        if (!definition)
++            return UNKNOWN;
++        const globals = globalEnvironment(fm, state);
++        return runFunction(definition, globals, {
++            ...state,
++            file: fixture.filePath,
++            depth: 1,
++            seen: new Set([fixture.filePath + "\0" + fixture.name]),
++        }, null).returned;
++    };
++    const result = runFunction(fn, global, state, { line: ref.line, column: ref.column ?? 0 }, fixtureResolver);
++    return result.env.get(receiver) || UNKNOWN;
++}
++function pythonDynamicModule(ref, receiver, context) {
++    const result = pythonBindingAt(ref, receiver, context);
++    return result?.kind === "module" ? result.name : null;
++}
++function fixtureByName(name, ref, context) {
++    const files = [ref.filePath];
++    let dir = ref.filePath.includes("/")
++        ? ref.filePath.slice(0, ref.filePath.lastIndexOf("/"))
++        : "";
++    for (;;) {
++        const p = dir ? dir + "/conftest.py" : "conftest.py";
++        if (!files.includes(p))
++            files.push(p);
++        if (!dir)
++            break;
++        dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
++    }
++    for (const file of files) {
++        const model = fileModel(file, context);
++        if (!model)
++            continue;
++        const mappings = context.getImportMappings(file, "python"), matches = [];
++        for (const decorated of children(model.tree.rootNode).filter((n) => n.type === "decorated_definition")) {
++            const fn = field(decorated, "definition");
++            if (fn?.type !== "function_definition")
++                continue;
++            for (const decorator of children(decorated).filter((n) => n.type === "decorator")) {
++                const d = children(decorator)[0], call = d?.type === "call" ? d : null, qualified = dotted(call ? field(call, "function") : d);
++                if (!mappings.some((m) => m.source === "pytest" &&
++                    (m.isNamespace
++                        ? qualified === m.localName + ".fixture"
++                        : m.exportedName === "fixture" && qualified === m.localName)))
++                    continue;
++                const keyword = children(field(call, "arguments")).find((n) => n.type === "keyword_argument" && field(n, "name")?.text === "name");
++                const injected = keyword
++                    ? literal(field(keyword, "value"))
++                    : field(fn, "name")?.text;
++                if (injected !== name)
++                    continue;
++                matches.push(...context
++                    .getNodesByName(field(fn, "name").text)
++                    .filter((n) => n.filePath === file &&
++                    n.startLine === fn.startPosition.row + 1 &&
++                    n.kind === "function"));
++            }
++        }
++        if (matches.length)
++            return matches.length === 1 ? matches[0] : null;
++        const imported = mappings.filter((m) => m.localName === name && !m.isNamespace);
++        if (imported.length === 1) {
++            const target = importedTarget(name, { file, context }, model.tree.rootNode);
++            if (target && target.kind === "function" && isFixture(target, context))
++                return target;
++        }
++    }
++    return null;
++}
++function isFixture(node, context) {
++    const fm = fileModel(node.filePath, context), fn = findCallable(fm, node);
++    if (fn?.parent?.type !== "decorated_definition")
++        return false;
++    const mappings = context.getImportMappings(node.filePath, "python");
++    return children(fn.parent)
++        .filter((n) => n.type === "decorator")
++        .some((n) => {
++        const d = children(n)[0], name = dotted(d?.type === "call" ? field(d, "function") : d);
++        return mappings.some((m) => m.source === "pytest" &&
++            (m.isNamespace
++                ? name === m.localName + ".fixture"
++                : m.exportedName === "fixture" && name === m.localName));
++    });
++}
++exports.expr = expr;
++exports.fileModel = fileModel;
++exports.methodOnType = methodOnType;
++exports.missingAttributeMethod = missingAttributeMethod;
++exports.environmentAt = function (ref, context) {
++    const caller = context.getNodeById(ref.fromNodeId), fm = fileModel(ref.filePath, context);
++    if (!fm || !caller)
++        return null;
++    const state = { file: ref.filePath, context, depth: 0, seen: new Set() };
++    let env = globalEnvironment(fm, state);
++    const fn = findCallable(fm, caller);
++    if (fn) {
++        const ownerName = caller.qualifiedName.split("::").slice(0, -1).join("::");
++        const owners = context
++            .getNodesByName(ownerName.split("::").at(-1))
++            .filter((n) => n.filePath === caller.filePath &&
++            n.kind === "class" &&
++            n.qualifiedName === ownerName);
++        if (owners.length === 1)
++            state.self = value("instance", owners[0].id, owners[0].filePath);
++        env = runFunction(fn, env, state, { line: ref.line, column: ref.column }, (name) => {
++            if (!caller.name.startsWith("test"))
++                return UNKNOWN;
++            const fixture = fixtureByName(name, ref, context);
++            return fixture
++                ? invoke(value("projectFunction", fixture.id, fixture.filePath), state, null)
++                : UNKNOWN;
++        }).env;
++    }
++    else {
++        env = new Map();
++        runBlock(fm.tree.rootNode, env, state, {
++            line: ref.line,
++            column: ref.column,
++        });
++    }
++    return { model: fm, env, state };
++};
++exports.clearContext = function (context) {
++    const cache = CACHE.get(context);
++    if (cache)
++        for (const m of cache.values())
++            m.tree.delete();
++    CACHE.delete(context);
++    METHODS.delete(context);
++    MISSING.delete(context);
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.d.ts
+@@ -0,0 +1,19 @@
++export function resolvePythonProtocol(ref: any, context: any): {
++    original: any;
++    targetNodeId: any;
++    confidence: number;
++    resolvedBy: string;
++    metadata: {
++        semanticDependency: boolean;
++    };
++    edgeKind: string;
++} | null;
++export function resolvePythonBase(ref: any, context: any): {
++    original: any;
++    targetNodeId: any;
++    confidence: number;
++    resolvedBy: string;
++    metadata: {
++        semanticDependency: boolean;
++    };
++} | null;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/python-protocol.js
+@@ -0,0 +1,109 @@
++"use strict";
++const flow = require("./python-dynamic-module");
++const field = (n, k) => n?.childForFieldName(k);
++function at(root, ref, type, endIndex) {
++    const pending = [root];
++    while (pending.length) {
++        const n = pending.pop();
++        if ((!type || n.type === type) &&
++            n.startPosition.row + 1 === ref.line &&
++            n.startPosition.column === ref.column &&
++            (endIndex == null || n.endIndex === endIndex))
++            return n;
++        pending.push(...n.namedChildren);
++    }
++    return null;
++}
++exports.resolvePythonProtocol = function (ref, context) {
++    const prefix = "@python:";
++    if (!ref.referenceName.startsWith(prefix))
++        return null;
++    const state = flow.environmentAt(ref, context);
++    if (!state)
++        return null;
++    const rawTag = ref.referenceName.slice(prefix.length), tag = rawTag.split(":")[0], endIndex = Number(rawTag.split(":")[1]);
++    let target;
++    if (tag === "attribute") {
++        const n = at(state.model.tree.rootNode, ref, "attribute", endIndex), v = flow.expr(field(n, "object"), state.env, state.state);
++        if (v?.kind === "instance" &&
++            !state.env.has("@field:" +
++                (v.allocation || v.name) +
++                ":" +
++                field(n, "attribute")?.text))
++            target = flow.missingAttributeMethod(v.name, field(n, "attribute")?.text, context);
++    }
++    else if (tag === "callable") {
++        const n = at(state.model.tree.rootNode, ref, "call", endIndex), v = flow.expr(field(n, "function"), state.env, state.state);
++        if (v?.kind === "projectFunction")
++            target = context.getNodeById(v.name);
++        else if (v?.kind === "instance")
++            target = flow.methodOnType(v.name, "__call__", context);
++    }
++    else if (["with-enter", "with-exit", "async-enter", "async-exit"].includes(tag)) {
++        const item = at(state.model.tree.rootNode, ref, "with_item", endIndex);
++        let expression = field(item, "value");
++        if (expression?.type === "as_pattern")
++            expression = expression.namedChildren[0];
++        const receiver = flow.expr(expression, state.env, state.state);
++        if (receiver?.kind === "instance") {
++            const method = { "with-enter": "__enter__", "with-exit": "__exit__", "async-enter": "__aenter__", "async-exit": "__aexit__" }[tag];
++            target = flow.methodOnType(receiver.name, method, context);
++        }
++    }
++    else if (rawTag.startsWith("base-binding:")) {
++        const [index, ...parts] = rawTag.slice("base-binding:".length).split(":");
++        const name = parts.join(":");
++        const { extractImportMappings, resolveViaImport, } = require("./import-resolver");
++        const hit = resolveViaImport({ ...ref, referenceName: name, referenceKind: "references" }, context);
++        const imported = hit && context.getNodeById(hit.targetNodeId);
++        if (imported &&
++            ["variable", "constant", "type_alias"].includes(imported.kind))
++            target = Number(index) === 0 ? imported : null;
++        if (!name.includes(".")) {
++            const caller = context.getNodeById(ref.fromNodeId);
++            const own = context
++                .getNodesByName(name)
++                .filter((n) => ["variable", "constant", "type_alias"].includes(n.kind) &&
++                n.filePath === ref.filePath &&
++                n.startLine < ref.line);
++            const scopes = caller.qualifiedName.split("::").slice(0, -1);
++            for (let i = scopes.length; i >= 0; i--) {
++                const q = [...scopes.slice(0, i), name].join("::"), matches = own
++                    .filter((n) => n.qualifiedName === q)
++                    .sort((a, b) => a.startLine - b.startLine);
++                if (matches.length) {
++                    target = matches[Number(index)];
++                    break;
++                }
++            }
++        }
++    }
++    return target
++        ? {
++            original: ref,
++            targetNodeId: target.id,
++            confidence: 0.9,
++            resolvedBy: "python-protocol",
++            metadata: { semanticDependency: true },
++            edgeKind: rawTag.startsWith("base-binding:") ? "references" : "calls",
++        }
++        : null;
++};
++exports.resolvePythonBase = function (ref, context) {
++    const atState = flow.environmentAt(ref, context);
++    if (!atState)
++        return null;
++    const n = at(atState.model.tree.rootNode, ref);
++    if (!n)
++        return null;
++    const v = flow.expr(n, atState.env, atState.state);
++    if (v?.kind !== "class")
++        return null;
++    return {
++        original: ref,
++        targetNodeId: v.name,
++        confidence: 0.9,
++        resolvedBy: "python-binding",
++        metadata: { semanticDependency: true },
++    };
++};
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/resolver-worker.js b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/resolver-worker.js
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/resolver-worker.js
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/resolver-worker.js
+@@ -36,10 +36,11 @@
+ let queries = null;
+ let resolver = null;
+ let dbPath = null;
+-port.on('message', (msg) => {
++port.on('message', async (msg) => {
+     try {
+         switch (msg.type) {
+             case 'open': {
++                await require('../extraction/grammars').loadGrammarsForLanguages(['python', 'java', 'csharp']);
+                 const tOpen = Date.now();
+                 dbPath = msg.dbPath;
+                 const created = (0, sqlite_adapter_1.createDatabase)(msg.dbPath, { readOnly: true });
+@@ -141,4 +142,3 @@
+         });
+     }
+ });
+-//# sourceMappingURL=resolver-worker.js.map
+\ No newline at end of file
+diff --git a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/types.d.ts b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/types.d.ts
+--- a/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/types.d.ts
++++ b/node_modules/@colbymchenry/codegraph-win32-x64/lib/dist/resolution/types.d.ts
+@@ -39,7 +39,7 @@
+     /** Confidence score (0-1) */
+     confidence: number;
+     /** How it was resolved */
+-    resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path' | 'function-ref';
++    resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path' | 'function-ref' | 'python-protocol' | 'python-binding';
+     /**
+      * Edge kind the edge should carry when it is NOT the ref's own kind — a
+      * framework that turns a `calls` ref into a `navigates` edge, for example.
+@@ -365,4 +365,3 @@
+  * call.
+  */
+ export declare const CPP_DEFINE_SIGNATURE: RegExp;
+-//# sourceMappingURL=types.d.ts.map
+\ No newline at end of file

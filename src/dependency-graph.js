@@ -1,5 +1,4 @@
 import { createKeyMapper } from './symbol-key.js';
-import { pythonSourceBindings } from './python-source-binding.js';
 import codegraph from '@colbymchenry/codegraph';
 
 const TYPES = new Set(['class', 'struct', 'interface']);
@@ -87,14 +86,15 @@ export class DependencyGraph {
             .map(n => [n.id, { id: n.id, kind: n.kind, name: n.name, filePath: n.filePath, startLine: n.startLine }])).values()];
         const edges = cg.getOutgoingEdgesFrom(nodes.map(n => n.id), [...RELATIONS]);
         const baseBindings = [];
-        if (typeof cg.getUnresolvedReferencesFrom === 'function') {
-            for (const node of cg.getNodesByKind('class').filter(n => n.language === 'python')) {
-                for (const reference of cg.getUnresolvedReferencesFrom(node.id).filter(r => ['extends', 'implements'].includes(r.referenceKind))) {
-                    for (const target of pythonSourceBindings(cg, node, reference)) baseBindings.push({ source: node.id, target: target.id, reference });
-                }
-            }
+        const byId = new Map(nodes.map(node => [node.id, node]));
+        for (const edge of edges.filter(edge => edge.metadata?.pythonRelation === 'base-binding')) {
+            if (!TYPES.has(byId.get(edge.source)?.kind) || !['variable', 'constant', 'type_alias'].includes(byId.get(edge.target)?.kind)) continue;
+            baseBindings.push({ source: edge.source, target: edge.target, reference: {
+                referenceName: edge.metadata.refName.split(':').slice(3).join(':'),
+                referenceKind: 'extends', line: edge.line, column: edge.column
+            } });
         }
-        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, semanticRelationsVersion: 3, nodes, edges, baseBindings, ...aggregate(nodes, edges) });
+        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, semanticRelationsVersion: 4, nodes, edges, baseBindings, ...aggregate(nodes, edges) });
     }
 
     constructor(snapshot) {

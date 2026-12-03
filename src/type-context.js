@@ -1,4 +1,3 @@
-import { pythonSourceBindings } from './python-source-binding.js';
 import { sdkKeyMapper } from './symbol-key.js';
 const TYPES = new Set(['class', 'struct', 'interface']);
 
@@ -42,8 +41,15 @@ export function getTypeContext(cg, node) {
     // A Python dynamic class is often stored as a variable. Preserve its source
     // binding as evidence, never relabel it as a statically resolved type edge.
     if (node.language === 'python') {
-        for (const reference of unresolved) {
-            for (const target of pythonSourceBindings(cg, node, reference)) bindings.push({ key: key(target), node: target, reference });
+        const bindingEdges = cg.getOutgoingEdgesFrom([node.id], ['references'])
+            .filter(edge => edge.metadata?.pythonRelation === 'base-binding');
+        const targets = cg.getNodesByIds(bindingEdges.map(edge => edge.target));
+        for (const edge of bindingEdges) {
+            const target = targets.get(edge.target);
+            if (target) bindings.push({ key: key(target), node: target, reference: {
+                referenceName: edge.metadata.refName.split(':').slice(3).join(':'),
+                referenceKind: 'extends', line: edge.line, column: edge.column
+            } });
         }
     }
     return { key: key(node), members, initializers, bases, edges, bindings, unresolved };

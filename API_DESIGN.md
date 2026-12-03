@@ -129,7 +129,7 @@ await repository.sync();
 
 ## 本轮新增契约
 
-符号 key 通常为三元组；仅同名、同文件、同行冲突时增加可选 `symbolId`，调用方必须透传，不能仅凭函数名查询。节点缓存使用 `sourceBindings` 标记，依赖缓存以 `semanticRelationsVersion: 3` 标记新增语义关系，旧缓存自动重建。
+符号 key 通常为三元组；仅同名、同文件、同行冲突时增加可选 `symbolId`，调用方必须透传，不能仅凭函数名查询。节点缓存使用 `sourceBindings` 标记，依赖缓存以 `semanticRelationsVersion: 4` 标记新增语义关系，旧缓存自动重建。
 
 新增 POST `/getTypeContext`（请求 `{ projectRoot, key }`），以及同名 JS 方法。以 SDK getTypeHierarchy/getChildren/getOutgoingEdgesFrom/getNodesByIds 提供类型成员、类体初始化关系及向上基类；过滤 SDK 层级图中向下的子类。动态 Python 基类绑定作为独立证据，不伪造 extends。getContent 可读取变量、常量、类型别名，并可为 GoogleTest 宏节点提供 testIdentity。详见 contracts.d.ts / OpenAPI。
 
@@ -137,3 +137,6 @@ await repository.sync();
 问题5、6补充：`getDependencies('class', key)` 现将 Python 未解析基类名称所引用的可确认变量定义加入 `dependencies`，并用可选 `bindings: [{ key, reference }]` 标注来源。条件分支的多处定义分别返回，不猜哪个分支会执行，不伪造 class 或 extends。依赖目标因此可以是 variable/constant/type_alias，可直接 getContent；文件依赖亦包含跨文件绑定。旧依赖缓存自动重建。
 
 `getAllFunctions()` 的 GoogleTest 项现直接包含 `testIdentity: { framework, macro, suite, name, displayName }`，例如 `PublicSlapLikeTest.Works`；`name` 继续保持 SDK 符号名以保证 key 可回查。普通函数不增加该字段。使用者可直接显示 testIdentity.displayName，无须读取宏源码。
+
+
+SDK 来源解析接入：Python 基类绑定依赖由 SDK 的 references 边提供，metadata.pythonRelation 为 base-binding；工具只投影节点及引用证据，不自行读取或解析导入源码。需要本批 SDK 累计补丁和新建索引，旧工具依赖快照会自动重建。
