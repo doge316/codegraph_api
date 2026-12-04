@@ -92,7 +92,15 @@ export interface ImportBinding {
     importedName: string;
     localName: string;
     isWildcard: boolean;
+    /** Source of this binding; bindings in one statement may come from different files. */
+    resolution?: ImportResolution;
 }
+
+export type ImportResolution =
+    | { kind: 'project'; targetFilePath: string; targetFilePaths?: never }
+    | { kind: 'project'; targetFilePath?: never; targetFilePaths: string[] }
+    | { kind: 'external'; targetFilePath?: never; targetFilePaths?: never }
+    | { kind: 'unresolved'; targetFilePath?: never; targetFilePaths?: string[] };
 
 export interface ImportEntry {
     startLine: number;
@@ -100,8 +108,8 @@ export interface ImportEntry {
     source: string;
     moduleSpecifier: string;
     bindings: ImportBinding[];
-    resolution: { kind: 'project'; targetFilePath: string }
-        | { kind: 'external' | 'unresolved'; targetFilePath?: never };
+    /** A single common target uses targetFilePath; multiple targets use targetFilePaths. */
+    resolution: ImportResolution;
 }
 
 export interface FileImportsResult {

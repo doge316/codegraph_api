@@ -6,7 +6,7 @@ import path from 'node:path';
 import { getClassContent } from './class-content.js';
 import { createCppOwnerResolver, createVisibleFilesResolver } from './cpp-owner.js';
 import { cppUsingNamespaces, cppEnclosingNamespaces } from './cpp-using-namespaces.js';
-import { createSyntaxSession, importStatements, resolveImport, topLevelBlocks, syntaxTestContext, syntaxContainers } from './sdk-syntax.js';
+import { createSyntaxSession, importStatements, resolveImport, topLevelBlocks, syntaxTestContext, syntaxContainers, syntaxEndLine } from './sdk-syntax.js';
 
 function apiError(code, message) {
     const error = new Error(message);
@@ -188,9 +188,9 @@ export async function getFileImports(cg, projectRoot, filePath) {
     try {
         const model = await syntax.file(normalized);
         const entries = importStatements(model, normalized).map(entry => ({
-            startLine: entry.node.startPosition.row + 1, endLine: entry.node.endPosition.row + 1,
-            source: entry.node.text, moduleSpecifier: entry.moduleSpecifier, bindings: entry.bindings,
-            resolution: resolveImport(cg, syntax, model, normalized, entry)
+            startLine: entry.node.startPosition.row + 1, endLine: syntaxEndLine(entry.node),
+            source: entry.node.text, moduleSpecifier: entry.moduleSpecifier,
+            ...resolveImport(cg, syntax, model, normalized, entry)
         }));
         return { filePath: normalized, imports: entries.sort((a, b) => a.startLine - b.startLine) };
     } finally { syntax.close(); }

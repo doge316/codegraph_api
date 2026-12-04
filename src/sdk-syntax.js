@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import codegraph from '@colbymchenry/codegraph';
+import { javaAnnotationNames } from './java-annotations.js';
+import { createExternalClassifier, resolveImportTargets, summarizeResolutions } from './import-resolution.js';
 
 const require = createRequire(import.meta.url);
 // Pin this compatibility boundary to the installed SDK. No copied grammar or parser.
@@ -52,6 +54,7 @@ export function createSyntaxSession(cg, root) {
     };
     return {
         context,
+        isExternal: createExternalClassifier(context),
         async file(file, { required = true } = {}) {
             if (models.has(file)) return models.get(file);
             if (models.size >= 8) { const [oldest, model] = models.entries().next().value; model?.tree?.delete(); models.delete(oldest); }
@@ -107,7 +110,7 @@ export function topLevelBlocks(model) {
     const names = node => [...walk(node, n => !['function_definition', 'class_definition', 'lambda'].includes(n.type))]
         .flatMap(n => n.type === 'assignment' ? bindingNames(field(n, 'left'))
             : ['variable_declarator', 'named_expression'].includes(n.type) ? bindingNames(field(n, 'name')) : []);
-    return model.tree.rootNode.namedChildren.filter(n => !comment(n) && !excluded.test(n.type) && !['import_from_statement', 'import_statement', 'using_directive', 'use_declaration'].includes(n.type)
+    return model.tree.rootNode.namedChildren.filter(n => !comment(n) && !excluded.test(n.type) && !['import_from_statement', 'import_statement', 'future_import_statement', 'using_directive', 'use_declaration'].includes(n.type)
         && n.type !== 'decorated_definition' && !['package_declaration', 'extern_crate_declaration'].includes(n.type))
         .map(n => ({ startLine: n.startPosition.row + 1, endLine: n.endPosition.row + 1,
             kind: n.type, definedNames: [...new Set(names(n))] }));
@@ -132,10 +135,17 @@ function rustBindings(node, prefix = '') {
 }
 
 export function importStatements(model, file) {
-    const kinds = new Set(['import_statement', 'import_from_statement', 'import_declaration', 'using_directive', 'use_declaration', 'preproc_include']);
+    const kinds = new Set(['import_statement', 'import_from_statement', 'future_import_statement', 'import_declaration', 'using_directive', 'use_declaration', 'preproc_include']);
     return model.all.filter(n => kinds.has(n.type)).flatMap(node => {
         const statement = node.text;
         let mappings = imports.extractImportMappings(file, statement, model.language);
+        if (node.type === 'future_import_statement') {
+            // The Python grammar gives compiler directives a separate node kind.
+            const bindings = node.namedChildren.filter(n => n.type === 'dotted_name' || n.type === 'aliased_import')
+                .map(n => ({ importedName: n.type === 'aliased_import' ? field(n, 'name').text : n.text,
+                    localName: field(n, 'alias')?.text || n.text, isWildcard: false }));
+            return [{ node, moduleSpecifier: '__future__', bindings }];
+        }
         if (model.language === 'rust') {
             const bindings = rustBindings(field(node, 'argument') || node.namedChildren.at(-1));
             return bindings.map(binding => ({ node, moduleSpecifier: binding.importedName, bindings: [binding] }));
@@ -171,38 +181,15 @@ export function importStatements(model, file) {
 }
 
 export function resolveImport(cg, session, model, file, entry) {
-    const specifier = entry.moduleSpecifier;
-    const ref = { fromNodeId: model.nodes.find(n => n.kind === 'file')?.id || '', referenceName: specifier,
-        referenceKind: 'imports', filePath: file, language: model.language,
-        line: entry.node.startPosition.row + 1, column: entry.node.startPosition.column };
-    // Match indexed import evidence by source position, never by module-name substring.
-    const ids = model.nodes.filter(n => n.kind === 'file' || n.kind === 'import').map(n => n.id);
-    const evidence = cg.getOutgoingEdgesFrom(ids, ['imports']).filter(edge => edge.line === ref.line);
-    const targets = cg.getNodesByIds(evidence.map(edge => edge.target));
-    const paths = [...new Set([...targets.values()].map(n => n.filePath).filter(p => p !== file))];
-    if (paths.length === 1) return { kind: 'project', targetFilePath: paths[0] };
-    let target;
-    if (['python', 'rust', 'java', 'csharp'].includes(model.language)) {
-        const hit = imports.resolveViaImport(ref, session.context);
-        if (hit) target = cg.getNode(hit.targetNodeId)?.filePath;
-    }
-    target ||= imports.resolveImportPath(specifier, file, model.language, session.context);
-    if (!target && model.language === 'python') target = imports.findPythonModuleFile(specifier, session.context, file)?.filePath;
-    if (!target && ['java', 'csharp'].includes(model.language)) {
-        const qualified = specifier.replace(/\.\*$/, '');
-        const candidates = [qualified, qualified.replace(/\.([^.]+)$/, '::$1')]
-            .flatMap(name => cg.getNodesByQualifiedName(name));
-        const files = [...new Set(candidates.map(n => n.filePath))];
-        if (files.length === 1) target = files[0];
-    }
-    if (target) return { kind: 'project', targetFilePath: target.replace(/\\/g, '/') };
-    // Missing relative/local imports are unresolved, not external.
-    const external = model.language === 'python'
-        ? !specifier.startsWith('.') && /^(?:sys|os|typing|collections|unittest|pytest|pytest_asyncio|importlib|pathlib|json|math|re|functools)(?:\.|$)/.test(specifier)
-        : model.language === 'rust' ? /^(std|core|alloc|proc_macro)::/.test(specifier)
-        : ['java', 'csharp'].includes(model.language) ? /^(java\.|javax\.|org\.junit\.|System(?:\.|$)|Xunit(?:\.|$)|NUnit\.|Microsoft\.VisualStudio\.TestTools\.)/.test(specifier)
-        : imports.isExternalImport(specifier, model.language, session.context);
-    return { kind: external ? 'external' : 'unresolved' };
+    const bindings = entry.bindings.map(binding => ({ ...binding,
+        resolution: resolveImportTargets(cg, session, model, file, entry, imports, binding) }));
+    return { bindings, resolution: bindings.length ? summarizeResolutions(bindings.map(binding => binding.resolution))
+        : resolveImportTargets(cg, session, model, file, entry, imports) };
+}
+
+/** Tree-sitter end positions are exclusive; a terminal newline is not another source line. */
+export function syntaxEndLine(node) {
+    return node.endPosition.row + (node.endPosition.column === 0 && node.endIndex > node.startIndex ? 0 : 1);
 }
 
 export function syntaxTestContext(cg, session, model, node) {
@@ -233,9 +220,12 @@ export function syntaxTestContext(cg, session, model, node) {
             const known = prefixes.filter(value => /^(Xunit\.|NUnit\.Framework\.|Microsoft\.VisualStudio\.TestTools\.UnitTesting\.)/.test(value));
             if (known.length === 1 && !model.nodes.some(n => n.name === name && ['class', 'struct'].includes(n.kind))) return known[0];
         }
-        if (model.language === 'java' && !name.includes('.')) {
-            const wildcards = statementImports.filter(entry => entry.moduleSpecifier.endsWith('.*'));
-            if (wildcards.length === 1 && !model.nodes.some(n => n.name === name && n.kind === 'class')) return wildcards[0].moduleSpecifier.slice(0, -1) + name;
+        if (model.language === 'java') {
+            const names = javaAnnotationNames(name, statementImports.map(entry => ({
+                moduleSpecifier: entry.moduleSpecifier,
+                isStatic: entry.node.children.some(n => n.type === 'static')
+            })), cg);
+            return names.length === 1 ? names[0] : name;
         }
         return name;
     };
@@ -272,7 +262,7 @@ export function syntaxTestContext(cg, session, model, node) {
             if (name) markers.push(name);
         }
     }
-    const result = { markers };
+    const result = { markers, markersVerified: true };
     if (fixtureName !== undefined) result.fixtureName = fixtureName;
     const owner = cg.getAncestors(node.id).find(n => n.kind === 'class');
     if (model.language === 'python' && owner) {

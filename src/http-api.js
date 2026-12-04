@@ -117,7 +117,7 @@ export function createHttpApi() {
         .post('/getFileImports', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getFileImports(body.filePath);
-        }, { body: fileBody, detail: routeDocumentation('getFileImports', '查询文件的结构化导入', '按需使用 SDK 解析目标文件，返回导入的完整坐标、原文、模块路径、别名/通配绑定和来源分类；项目内目标复用 SDK 导入解析及已有边，没有解析证据时返回 unresolved。', resultSchema.getFileImports) })
+        }, { body: fileBody, detail: routeDocumentation('getFileImports', '查询文件的结构化导入', '按需使用 SDK 解析目标文件，返回完整坐标、原文、绑定及逐绑定 resolution；单个项目目标保留 targetFilePath，多个目标返回 targetFilePaths。支持 Python future 指令；项目目标复用 SDK 解析与有效定义证据，未确认来源返回 unresolved。', resultSchema.getFileImports) })
         .post('/getFileSymbols', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getFileSymbols(body.filePath);

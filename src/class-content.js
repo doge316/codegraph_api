@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createCppOwnerResolver, cppMethodScope } from './cpp-owner.js';
+import { createSyntaxSession } from './sdk-syntax.js';
 
 const TYPE_KINDS = ['class', 'struct', 'interface'];
 const compare = (a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0)
@@ -15,12 +16,22 @@ function ambiguity(message, candidates) {
 
 // getCode returns whole lines. Restrict assembled fragments to the indexed declaration,
 // so two declarations on one line do not duplicate each other or include unrelated code.
-async function fragment(cg, node) {
+async function fragment(cg, node, syntax) {
     const source = await cg.getCode(node.id);
     if (source == null) {
         const error = new Error(`The indexed source is unavailable: ${node.filePath}; sync the repository.`);
         error.code = 'SOURCE_NOT_FOUND';
         throw error;
+    }
+    const declaration = syntax ? (await syntax.file(node.filePath)).declaration(node) : null;
+    if (declaration) {
+        const model = await syntax.file(node.filePath);
+        let end = declaration.endIndex;
+        if (TYPE_KINDS.includes(node.kind) && model.source[end] === ';') end++;
+        return {
+            source: model.source.slice(declaration.startIndex, end),
+            span: { filePath: node.filePath, startLine: declaration.startLine, endLine: declaration.endLine }
+        };
     }
     const lines = source.split('\n');
     const last = lines.length - 1;
@@ -36,7 +47,7 @@ async function fragment(cg, node) {
             lines[0] = lines[0].slice(node.startColumn);
         }
     }
-    return lines.join('\n');
+    return { source: lines.join('\n'), span: { filePath: node.filePath, startLine: node.startLine, endLine: node.endLine } };
 }
 
 function contains(outer, inner) {
@@ -48,16 +59,18 @@ function contains(outer, inner) {
     return startsBefore && endsAfter;
 }
 
-async function assemble(cg, nodes) {
+async function assemble(cg, nodes, syntax) {
     const unique = [...new Map(nodes.map(n => [n.id, n])).values()].sort((a, b) =>
         Number(TYPE_KINDS.includes(b.kind)) - Number(TYPE_KINDS.includes(a.kind)) || compare(a, b));
     // Members already present in a class body must not be appended again.
     const outermost = unique.filter((n, i) => !unique.some((other, j) =>
         other.id !== n.id && contains(other, n) && (!contains(n, other) || j < i)));
-    const fragments = await Promise.all(outermost.map(n => fragment(cg, n)));
+    // A session owns cached trees, so finish each fragment before the next parse.
+    const fragments = [];
+    for (const node of outermost) fragments.push(await fragment(cg, node, syntax));
     return {
-        source: fragments.join('\n\n'),
-        spans: outermost.map(n => ({ filePath: n.filePath, startLine: n.startLine, endLine: n.endLine }))
+        source: fragments.map(part => part.source).join('\n\n'),
+        spans: fragments.map(part => part.span)
     };
 }
 
@@ -88,11 +101,11 @@ async function projectScope(projectRoot, filePath, cache) {
     return { id: root };
 }
 
-async function csharpContent(cg, projectRoot, node) {
+async function csharpContent(cg, projectRoot, node, syntax) {
     const snippets = new Map();
     const info = async n => {
-        if (!snippets.has(n.id)) snippets.set(n.id, fragment(cg, n));
-        return declarationInfo(await snippets.get(n.id), n);
+        if (!snippets.has(n.id)) snippets.set(n.id, fragment(cg, n, syntax));
+        return declarationInfo((await snippets.get(n.id)).source, n);
     };
     const selected = await info(node);
     if (!selected?.partial) return null;
@@ -116,10 +129,10 @@ async function csharpContent(cg, projectRoot, node) {
         if (candidateScope.id !== scope.id || await parentSignature(candidate) !== parent) continue;
         parts.push(candidate);
     }
-    return assemble(cg, parts);
+    return assemble(cg, parts, syntax);
 }
 
-async function cppContent(cg, projectRoot, node) {
+async function cppContent(cg, projectRoot, node, syntax) {
     const resolver = createCppOwnerResolver(cg, projectRoot);
     const { types } = resolver;
     const methods = cg.getNodesByKind('method').filter(n => n.language === 'cpp');
@@ -136,13 +149,16 @@ async function cppContent(cg, projectRoot, node) {
         const match = await resolver.resolve(method, scopes);
         if (match && (match.id === node.id || cg.getAncestors(match.id).some(n => n.id === node.id))) members.push(method);
     }
-    return assemble(cg, members);
+    return assemble(cg, members, syntax);
 }
 
 /** No persistent association cache: each class query scans the current SDK index. */
 export async function getClassContent(cg, projectRoot, node) {
     if (!node.qualifiedName || !TYPE_KINDS.includes(node.kind)) return null;
-    if (node.language === 'cpp') return cppContent(cg, projectRoot, node);
-    if (node.language === 'csharp') return csharpContent(cg, projectRoot, node);
-    return null;
+    if (!['cpp', 'csharp'].includes(node.language)) return null;
+    const syntax = typeof cg.getProjectRoot === 'function' ? createSyntaxSession(cg, projectRoot) : null;
+    try {
+        return node.language === 'cpp' ? await cppContent(cg, projectRoot, node, syntax)
+            : await csharpContent(cg, projectRoot, node, syntax);
+    } finally { syntax?.close(); }
 }

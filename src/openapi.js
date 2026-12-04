@@ -83,17 +83,20 @@ export const apiDocumentation = {
             dependencies: { type: 'array', items: { anyOf: [ref('NodeKey'), ref('FileSelector')] } },
             bindings: array(object({ key: ref('NodeKey'), reference: { type: 'object', additionalProperties: true } }))
         }, ['entry', 'dependencies']),
-        ImportBinding: object({ importedName: string, localName: string, isWildcard: { type: 'boolean' } }, ['importedName', 'localName', 'isWildcard']),
+        ImportResolution: { oneOf: [
+            object({ kind: { type: 'string', enum: ['project'] }, targetFilePath: string }),
+            object({ kind: { type: 'string', enum: ['project'] }, targetFilePaths: array(string) }),
+            object({ kind: { type: 'string', enum: ['external'] } }),
+            object({ kind: { type: 'string', enum: ['unresolved'] }, targetFilePaths: array(string) }, ['kind'])
+        ] },
+        ImportBinding: object({ importedName: string, localName: string, isWildcard: { type: 'boolean' }, resolution: ref('ImportResolution') }, ['importedName', 'localName', 'isWildcard']),
         ImportEntry: object({
             startLine: integer,
             endLine: integer,
             source: string,
             moduleSpecifier: string,
             bindings: array(ref('ImportBinding')),
-            resolution: { oneOf: [
-                object({ kind: { type: 'string', enum: ['project'] }, targetFilePath: string }),
-                object({ kind: { type: 'string', enum: ['external', 'unresolved'] } })
-            ] }
+            resolution: ref('ImportResolution')
         }, ['startLine', 'endLine', 'source', 'moduleSpecifier', 'bindings', 'resolution']),
         FileImportsResult: object({ filePath: string, imports: array(ref('ImportEntry')) }, ['filePath', 'imports']),
         SymbolEntry: object({

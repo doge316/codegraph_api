@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { javaAnnotationNames } from './java-annotations.js';
 import { googleTestIdentity } from './gtest-identity.js';
 
 export { googleTestIdentity } from './gtest-identity.js';
@@ -94,8 +95,10 @@ export function createTestIdentityResolver(cg) {
                 const names = [...new Set(direct.map(n => n.name))];
                 return names.length === 1 ? names : [];
             }
-            const wildcards = imports.filter(n => /\.\*\s*;\s*$/.test(n.signature || ''));
-            return wildcards.length === 1 ? [`${wildcards[0].name.replace(/\.\*$/, '')}.${name}`] : [];
+            return javaAnnotationNames(name, imports.map(n => ({
+                moduleSpecifier: /\.\*\s*;\s*$/.test(n.signature || '') ? `${n.name.replace(/\.\*$/, '')}.*` : n.name,
+                isStatic: /\bimport\s+static\b/.test(n.signature || '')
+            })), cg);
         }
         if (node.language === 'csharp') {
             if (name.includes('.')) return [name];
@@ -132,7 +135,8 @@ export function createTestIdentityResolver(cg) {
         const rawMarkers = [...(node.decorators || []), ...references(node)
             .filter(ref => ref.referenceKind === 'decorates')
             .map(ref => ref.target?.qualifiedName || ref.referenceName)].filter(name => typeof name === 'string');
-        const markers = [...new Set([...rawMarkers.flatMap(name => qualifiedNames(node, name)), ...(syntax.markers || [])])];
+        const markers = [...new Set(syntax.markersVerified ? syntax.markers
+            : [...rawMarkers.flatMap(name => qualifiedNames(node, name)), ...(syntax.markers || [])])];
         const filename = path.posix.basename(node.filePath);
         const pytestFile = /^(?:test_.*|.*_test)\.py$/.test(filename);
         const pytestClass = !type || /^Test/.test(type.name) && !nodesFor(type.filePath).some(n =>
