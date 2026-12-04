@@ -3,6 +3,29 @@ import path from 'node:path';
 import { cppUsingNamespaces, cppEnclosingNamespaces } from './cpp-using-namespaces.js';
 
 const TYPE_KINDS = ['class', 'struct', 'interface'];
+// Follow only the SDK's resolved imports, never infer visibility from filenames.
+export function createVisibleFilesResolver(cg) {
+    const cache = new Map();
+    return filePath => {
+        if (cache.has(filePath)) return cache.get(filePath);
+        const seen = new Set();
+        const pending = [filePath];
+        while (pending.length) {
+            const file = pending.pop();
+            if (seen.has(file)) continue;
+            seen.add(file);
+            const nodes = cg.getNodesInFile?.(file) || [];
+            const edges = cg.getOutgoingEdgesFrom?.(nodes.map(n => n.id), ['imports']) || [];
+            const targets = cg.getNodesByIds?.(edges.map(e => e.target));
+            for (const edge of edges) {
+                const target = targets?.get(edge.target) || cg.getNode?.(edge.target);
+                if (target?.filePath && !seen.has(target.filePath)) pending.push(target.filePath);
+            }
+        }
+        cache.set(filePath, seen);
+        return seen;
+    };
+}
 export function cppMethodScope(node) {
     const suffix = `::${node.name}`;
     return node.qualifiedName?.endsWith(suffix) ? node.qualifiedName.slice(0, -suffix.length) : null;
@@ -17,25 +40,7 @@ export function createCppOwnerResolver(cg, projectRoot) {
         entries.push(type);
         typesByName.set(type.qualifiedName, entries);
     }
-    const visibility = new Map();
-    const visibleFiles = filePath => {
-        if (visibility.has(filePath)) return visibility.get(filePath);
-        const seen = new Set();
-        const pending = [filePath];
-        while (pending.length) {
-            const file = pending.pop();
-            if (seen.has(file)) continue;
-            seen.add(file);
-            const nodes = cg.getNodesInFile(file);
-            const edges = cg.getOutgoingEdgesFrom(nodes.map(n => n.id), ['imports']);
-            const targets = cg.getNodesByIds(edges.map(e => e.target));
-            for (const target of targets.values()) {
-                if (typeof target.filePath === 'string' && target.filePath && target.filePath !== file) pending.push(target.filePath);
-            }
-        }
-        visibility.set(filePath, seen);
-        return seen;
-    };
+    const visibleFiles = createVisibleFilesResolver(cg);
     const sources = new Map();
     const sourceFor = async file => {
         if (!sources.has(file)) sources.set(file, fs.readFile(path.join(projectRoot, file), 'utf8'));

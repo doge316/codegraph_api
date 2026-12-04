@@ -1,4 +1,8 @@
-const KINDS = new Set(['function','method','class','struct','interface','variable','constant','type_alias']);
+import codegraph from '@colbymchenry/codegraph';
+
+// Listing a symbol and reading its content have separate kind restrictions.
+// Every symbol emitted by a graph query must participate in key disambiguation.
+const KINDS = new Set(codegraph.NODE_KINDS);
 const identity = node => JSON.stringify([node.name,node.filePath,node.startLine]);
 export function createKeyMapper(nodes) {
     const groups = new Map();

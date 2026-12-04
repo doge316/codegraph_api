@@ -54,7 +54,11 @@ async function assemble(cg, nodes) {
     // Members already present in a class body must not be appended again.
     const outermost = unique.filter((n, i) => !unique.some((other, j) =>
         other.id !== n.id && contains(other, n) && (!contains(n, other) || j < i)));
-    return (await Promise.all(outermost.map(n => fragment(cg, n)))).join('\n\n');
+    const fragments = await Promise.all(outermost.map(n => fragment(cg, n)));
+    return {
+        source: fragments.join('\n\n'),
+        spans: outermost.map(n => ({ filePath: n.filePath, startLine: n.startLine, endLine: n.endLine }))
+    };
 }
 
 function declarationInfo(source, node) {

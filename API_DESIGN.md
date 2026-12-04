@@ -6,13 +6,15 @@
 | --- | --- | --- |
 | `initialize(options)` | 可选语言范围：字符串、数组或 null | 新仓库建库，返回 SDK 的 IndexResult 或 SyncResult，并创建符号缓存 |
 | `sync()` | 无 | 按原语言范围更新，返回 SDK 的 SyncResult，并刷新符号缓存 |
-| `getCallees(key)` | `{ name, filePath, startLine }` | 返回 `{ entry, functions, edges }`，仅包含直接调用 |
-| `getContent(input)` | 同上，或 `{ kind: 'file', filePath }` | 返回 `{ node, filePath, source }` |
-| `getAllFunctions()` | 无 | 返回函数和方法的 NodeKey 数组 |
-| `getLocation(key)` | `{ name, filePath, startLine }` | 返回 `{ key, filePath, container }`，查询函数或方法的定义归属 |
+| `getCallees(key)` | `{ name, filePath, startLine }` | 返回 `{ entry, functions, decorators, instantiates, references, edges }`，仅包含直接关系 |
+| `getContent(input)` | 同上，或 `{ kind: 'file', filePath }` | 返回 `{ node, filePath, source, spans }`，spans 为各片段的真实文件与起止行 |
+| `getAllFunctions()` | 无 | 返回函数和方法的 NodeKey 数组，复用 SDK 语法结构及来源证据附 testIdentity |
+| `getLocation(key)` | `{ name, filePath, startLine }` | 返回 `{ key, filePath, container, containers, fixture? }`，containers 为由内到外的完整容器链 |
 | `getDependencies(level, input)` | class: `NodeKey`；file: `FileSelector` | 返回 `{ entry, dependencies }`，按目标去重的直接 class/file 依赖 |
+| `getFileImports(filePath)` | 仓库内文件相对路径 | 返回 `{ filePath, imports }`，包含完整语句范围、原文、绑定与来源分类 |
+| `getFileSymbols(filePath)` | 仓库内文件相对路径 | 返回 `{ filePath, symbols, topLevelBlocks }`；符号来自 SDK 索引，声明头及顶层块来自同一 SDK 的语法树 |
 
-所有方法返回 Promise。`getAllFunctions`、`getCallees`、`getLocation` 的符号返回值使用三元 key；调用边仍保留 SDK 原生结构，边的 source/target 仍为内部节点 ID。`getContent` 返回原生节点，完整文件没有对应 file 节点时，`node` 可以为 null。
+所有方法返回 Promise。`getAllFunctions`、`getCallees`、`getLocation` 的符号返回值使用三元 key（同名同文件同行冲突附 symbolId）；调用边仍保留 SDK 原生结构，边的 source/target 仍为内部节点 ID。`getContent` 返回原生节点，完整文件没有对应 file 节点时，`node` 可以为 null。
 
 ## HTTP 调用层
 
@@ -29,12 +31,14 @@
 | `/getContent` | `{ projectRoot, input }` |
 | `/getLocation` | `{ projectRoot, key }` |
 | `/getDependencies` | `{ projectRoot, level, input }` |
+| `/getFileImports` | `{ projectRoot, filePath }` |
+| `/getFileSymbols` | `{ projectRoot, filePath }` |
 
 请求使用 `Content-Type: application/json`。`projectRoot` 必须是服务所在机器上的现有仓库绝对路径。`key` 是三元 key，`input` 是三元 key 或文件选择器。初始化支持省略 options，语言参数沿用现有业务规则。
 
 `RepositoryManager.getRepository(projectRoot)` 校验路径、执行 `realpath()`，以真实路径为 Map key 获取或创建实例。所有路由使用同一管理对象，同一仓库复用实例和内存缓存；已有仓库可直接查询，重启服务后首次查询从持久缓存恢复，不要求再调用 initialize。不增加操作队列，使用方安排更新与查询分开进行。
 
-HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, message } }`，参数或 JSON 无效返回 `400`，资源不存在返回 `404`，仓库未初始化、已初始化或节点歧义返回 `409`，其他内部错误返回 `500`。歧义附带 `error.candidates`；建库错误存在原始结果时附带 `error.result`。SDK 当前没有为已初始化/未初始化提供错误码，HTTP 层根据固定 SDK 版本的对应错误消息映射，业务模块不变。
+HTTP `200` 直接返回业务结果的 JSON。错误统一为 `{ error: { code, message } }`，参数或 JSON 无效返回 `400`，资源不存在返回 `404`，仓库未初始化、已初始化或节点歧义返回 `409`，目标文件的 SDK grammar 不可用返回 `501`（`SDK_CAPABILITY_REQUIRED`），其他内部错误返回 `500`。歧义附带 `error.candidates`；建库错误存在原始结果时附带 `error.result`。SDK 当前没有为已初始化/未初始化提供错误码，HTTP 层根据固定 SDK 版本的对应错误消息映射，业务模块不变。
 
 新增代码职责：`server.js` 负责启动与退出，`http-api.js` 负责路由、参数及错误转换，`repository-manager.js` 负责实例复用。HTTP 层没有增加数据库表、节点查询方法或缓存格式，也不负责上传代码文件。
 
@@ -136,7 +140,18 @@ await repository.sync();
 
 问题5、6补充：`getDependencies('class', key)` 现将 Python 未解析基类名称所引用的可确认变量定义加入 `dependencies`，并用可选 `bindings: [{ key, reference }]` 标注来源。条件分支的多处定义分别返回，不猜哪个分支会执行，不伪造 class 或 extends。依赖目标因此可以是 variable/constant/type_alias，可直接 getContent；文件依赖亦包含跨文件绑定。旧依赖缓存自动重建。
 
-`getAllFunctions()` 的 GoogleTest 项现直接包含 `testIdentity: { framework, macro, suite, name, displayName }`，例如 `PublicSlapLikeTest.Works`；`name` 继续保持 SDK 符号名以保证 key 可回查。普通函数不增加该字段。使用者可直接显示 testIdentity.displayName，无须读取宏源码。
+`getAllFunctions()` 的 GoogleTest 项现直接包含 `testIdentity: { framework, role: "case", macro, suite, name, displayName }`，例如 `PublicSlapLikeTest.Works`；`name` 继续保持 SDK 符号名以保证 key 可回查。普通函数不增加该字段。使用者可直接显示 testIdentity.displayName，无须读取宏源码。
 
 
 SDK 来源解析接入：Python 基类绑定依赖由 SDK 的 references 边提供，metadata.pythonRelation 为 base-binding；工具只投影节点及引用证据，不自行读取或解析导入源码。需要本批 SDK 累计补丁和新建索引，旧工具依赖快照会自动重建。
+
+## 上游能力补充实现
+
+- `sdk-syntax.js` 是 SDK 1.6.2 的局部语法适配层，使用平台包内已有 grammar、导入解析和解析上下文。查询按文件复用语法树，并及时释放；不复制 SDK 解析器，不另建全库源码扫描和调用图。
+- `getContent` 保留原 key 与原生 node，普通符号的 source/spans 和文件符号的 startLine/endLine 包含 Python 装饰器、Rust 外部属性、C++模板头。输入 key.startLine 仍是原索引位置，不能用扩展后的声明起点替换 key。跨文件类型的 spans 继续按拼接顺序返回。
+- `getLocation` 组合 SDK 祖先和 C++类外所属类型；namespace 没有独立索引节点时，用局部语法范围补充。GoogleTest fixture 按可见性及作用域筛选，歧义报错。
+- `getAllFunctions` 与内容查询共用测试身份解析，按语法标记及导入来源确认框架，保留 fixture 自定义 name。pytest 默认文件/类收集约定与 unittest 继承证据分开判断。
+- `getFileImports` 按完整语句提取绑定，保留重复导入的位置，复用 SDK 模块解析与 imports 边。无法证实 project/external 时返回 unresolved，不能把相对路径或未知包直接认定为已解析。
+- `getFileSymbols` 枚举 SDK 已有符号并返回成员容器，补全完整声明范围；Python 等语言返回实际顶层语句块和 definedNames。输出消歧覆盖全部 SDK 节点种类，不扩大内容读取白名单。
+- SDK 仅补充初始化字段来源与 Python property 调用语义。接入原解析出口，复用已有缓存、导入、类型及增量失效机制；提取版本升至 29，已有项目需重建索引后验收。
+- 本次 SDK 改动见 [SDK补充修改记录](./问题汇总/SDK修改/SDK补充修改记录.md)。新增跨平台累计补丁替换旧补丁，安装方式仍见 patches/README.md。

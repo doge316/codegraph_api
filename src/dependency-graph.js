@@ -3,6 +3,8 @@ import codegraph from '@colbymchenry/codegraph';
 
 const TYPES = new Set(['class', 'struct', 'interface']);
 const FUNCTIONS = new Set(['function', 'method']);
+// Non-function symbols reachable from a function body via references edges.
+const REFERENCE_TARGETS = new Set(['variable', 'constant', 'enum', 'enum_member', 'type_alias', 'class', 'struct', 'interface', 'field']);
 const CLASS_RELATIONS = new Set(['calls', 'extends', 'implements', 'instantiates', 'references', 'decorates']);
 const RELATIONS = new Set([...CLASS_RELATIONS, 'imports', 'contains', 'decorates']);
 const toKey = n => ({ name: n.name, filePath: n.filePath, startLine: n.startLine });
@@ -76,6 +78,7 @@ export class DependencyGraph {
     #calls = new Map();
     #decorators = new Map();
     #instantiates = new Map();
+    #references = new Map();
     #classes = new Map();
     #files = new Map();
     #baseBindings = new Map();
@@ -94,7 +97,7 @@ export class DependencyGraph {
                 referenceKind: 'extends', line: edge.line, column: edge.column
             } });
         }
-        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, semanticRelationsVersion: 4, nodes, edges, baseBindings, ...aggregate(nodes, edges) });
+        return new DependencyGraph({ version: 1, decoratorRelationsVersion: 1, semanticRelationsVersion: 5, nodes, edges, baseBindings, ...aggregate(nodes, edges) });
     }
 
     constructor(snapshot) {
@@ -113,6 +116,7 @@ export class DependencyGraph {
             if (edge.kind === 'calls') append(this.#calls, edge.source, index);
             if (edge.kind === 'decorates') append(this.#decorators, edge.source, index);
             if (edge.kind === 'instantiates') append(this.#instantiates, edge.source, index);
+            if (edge.kind === 'references') append(this.#references, edge.source, index);
         });
         const validatePairs = (pairs, map, classLevel) => {
             const seen = new Set();
@@ -169,13 +173,20 @@ export class DependencyGraph {
             const target = this.#nodes.get(edge.target);
             if (target && TYPES.has(target.kind)) instantiatedTypes.set(target.id, target);
         }
+        const referenceEdges = (this.#references.get(node.id) || []).map(index => this.#snapshot.edges[index]);
+        const references = new Map();
+        for (const edge of referenceEdges) {
+            const target = this.#nodes.get(edge.target);
+            if (target && target.id !== node.id && REFERENCE_TARGETS.has(target.kind)) references.set(target.id, target);
+        }
         return {
             entry: this.#key(node),
             instantiates: [...instantiatedTypes.values()].sort(compare).map(this.#key),
             decorators: [...decorators.values()].sort(compare).map(this.#key),
             functions: [...functions.values()].sort(compare).map(this.#key),
+            references: [...references.values()].sort(compare).map(this.#key),
             // Do not let a caller mutate the in-memory graph through returned SDK edge objects.
-            edges: structuredClone([...edges, ...decoratorEdges, ...instantiationEdges])
+            edges: structuredClone([...edges, ...decoratorEdges, ...instantiationEdges, ...referenceEdges])
         };
     }
 

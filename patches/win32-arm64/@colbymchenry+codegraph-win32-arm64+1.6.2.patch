@@ -70,7 +70,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/extractio
 -exports.EXTRACTION_VERSION = 27;
 -//# sourceMappingURL=extraction-version.js.map
 \ No newline at end of file
-+exports.EXTRACTION_VERSION = 28;
++exports.EXTRACTION_VERSION = 29;
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/extraction/grammars.js b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/extraction/grammars.js
 --- a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/extraction/grammars.js
 +++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/extraction/grammars.js
@@ -528,10 +528,22 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
          if (!resolved || ref.referenceKind !== 'calls')
              return resolved;
          const target = this.nodeById(resolved.targetNodeId);
-@@ -1049,6 +1059,28 @@
+@@ -1049,6 +1059,40 @@
          }, ref);
      }
      resolveOneInner(ref) {
++        if (ref.language === 'python' && ref.referenceKind === 'calls' && !ref.referenceName.startsWith('@python:')) {
++            const fieldCall = require('./python-protocol').resolvePythonFieldCall(ref, this.context);
++            if (fieldCall?.handled)
++                return fieldCall.target ? { original: ref, targetNodeId: fieldCall.target.id,
++                    confidence: 0.9, resolvedBy: 'python-protocol', metadata: { semanticDependency: true, lifecycleField: true } } : null;
++        }
++        if (ref.referenceKind === 'calls' && ['java', 'csharp', 'cpp'].includes(ref.language)) {
++            const fieldCall = require('./lifecycle-fields').resolveLifecycleFieldCall(ref, this.context);
++            if (fieldCall?.handled)
++                return fieldCall.target ? { original: ref, targetNodeId: fieldCall.target.id,
++                    confidence: 0.9, resolvedBy: 'instance-method', metadata: { semanticDependency: true, lifecycleField: true } } : null;
++        }
 +        if (ref.language === 'python' && ref.referenceKind === 'decorates') {
 +            const target = require('./python-dynamic-module').pythonDecoratorTarget(ref, this.context);
 +            if (target)
@@ -557,7 +569,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
          // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
          // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
          if ((0, cpp_constructor_1.isCppConstructorRef)(ref))
-@@ -1370,6 +1402,7 @@
+@@ -1370,6 +1414,7 @@
                      // tooling label "callback registration" and lets validation diff
                      // exactly the edges this feature added.
                      ...(ref.original.referenceKind === 'function_ref' ? { fnRef: true } : {}),
@@ -565,7 +577,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
                  },
              }));
          });
-@@ -2272,6 +2305,9 @@
+@@ -2272,6 +2317,9 @@
       * serve; anything else stays a silent miss rather than a wrong edge.
       */
      isPythonProjectModule(ref, receiver) {
@@ -575,7 +587,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
          for (const imp of this.context.getImportMappings(ref.filePath, ref.language)) {
              if (imp.localName !== receiver)
                  continue;
-@@ -2284,7 +2320,7 @@
+@@ -2284,7 +2332,7 @@
                  : imp.source.endsWith('.')
                      ? `${imp.source}${imp.exportedName}`
                      : `${imp.source}.${imp.exportedName}`;
@@ -584,7 +596,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
                  return true;
              }
          }
-@@ -2957,4 +2993,3 @@
+@@ -2957,4 +3005,3 @@
      resolver.initialize();
      return resolver;
  }
@@ -648,6 +660,330 @@ new file mode 100644
 @@ -0,0 +1,2 @@
 +"use strict";
 +exports.selectJavaOverload = (target, ref, context) => require("./overload-selection").selectOverload(target, ref, context, "java");
+diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.d.ts b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.d.ts
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.d.ts
+@@ -0,0 +1,4 @@
++export function resolveLifecycleFieldCall(ref: any, context: any): {
++    handled: boolean;
++    target: any;
++} | null;
+diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.js b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/lifecycle-fields.js
+@@ -0,0 +1,310 @@
++"use strict";
++// Field receiver analysis stays in SDK resolution, using its AST and type/import lookup.
++const { model, find, field } = require('./overload-selection');
++const { resolveViaImport, resolveImportPath } = require('./import-resolver');
++const TYPE_KINDS = new Set(['class', 'struct', 'interface']);
++const CALLABLES = new Set(['method_declaration', 'constructor_declaration', 'function_definition']);
++const children = n => n?.namedChildren || [];
++function nodes(root, stop = () => false) {
++    const result = [], pending = root ? [root] : [];
++    while (pending.length) {
++        const n = pending.pop();
++        result.push(n);
++        if (!stop(n))
++            pending.push(...children(n).reverse());
++    }
++    return result;
++}
++function ownerOf(caller, context) {
++    const parts = caller.qualifiedName.split('::');
++    parts.pop();
++    while (parts.length) {
++        const candidates = context.getNodesByQualifiedName(parts.join('::')).filter(n => TYPE_KINDS.has(n.kind)
++            && n.language === caller.language && (n.filePath === caller.filePath || caller.language === 'cpp'));
++        if (candidates.length === 1)
++            return candidates[0];
++        parts.pop();
++    }
++    if (caller.language === 'cpp' && ['TEST_F', 'TEST_P', 'TYPED_TEST', 'TYPED_TEST_P'].includes(caller.name)) {
++        const suite = /^\(\s*([A-Za-z_]\w*)\s*,/.exec(caller.signature || '')?.[1];
++        if (suite) {
++            const types = context.getNodesByName(suite).filter(n => TYPE_KINDS.has(n.kind) && n.language === 'cpp');
++            const lexical = caller.qualifiedName.split('::');
++            lexical.pop();
++            while (lexical.length) {
++                const scoped = types.filter(n => n.qualifiedName === [...lexical, suite].join('::'));
++                if (scoped.length === 1)
++                    return scoped[0];
++                if (scoped.length > 1)
++                    return null;
++                lexical.pop();
++            }
++            const visible = types.filter(n => n.filePath === caller.filePath && n.qualifiedName === suite);
++            if (visible.length === 1)
++                return visible[0];
++            const imported = require('./import-resolver').resolveViaImport({ fromNodeId: caller.id,
++                referenceName: suite, referenceKind: 'references', language: 'cpp', filePath: caller.filePath,
++                line: caller.startLine, column: caller.startColumn }, context);
++            if (imported)
++                return context.getNodeById(imported.targetNodeId);
++            const reachable = new Set(), pending = [caller.filePath];
++            while (pending.length) {
++                const file = pending.pop();
++                if (reachable.has(file))
++                    continue;
++                reachable.add(file);
++                for (const mapping of context.getImportMappings(file, 'cpp')) {
++                    const target = resolveImportPath(mapping.source, file, 'cpp', context);
++                    if (target && !reachable.has(target))
++                        pending.push(target);
++                }
++            }
++            const included = types.filter(n => reachable.has(n.filePath) && n.qualifiedName === suite);
++            if (included.length === 1)
++                return included[0];
++        }
++    }
++    return null;
++}
++function resolveType(text, ref, context) {
++    if (!text)
++        return null;
++    const name = text.replace(/<[^<>]*>/g, '').replace(/[\s*&]/g, '').replace(/^(?:class|struct)/, '');
++    const hit = resolveViaImport({ ...ref, referenceName: name, referenceKind: 'references' }, context);
++    const imported = hit && context.getNodeById(hit.targetNodeId);
++    if (imported && TYPE_KINDS.has(imported.kind))
++        return imported;
++    if (name.includes('::') || name.includes('.')) {
++        const exact = context.getNodesByQualifiedName(name.replace(/\.([^.]+)$/, '::$1')).concat(context.getNodesByQualifiedName(name))
++            .filter(n => TYPE_KINDS.has(n.kind) && n.language === ref.language);
++        const unique = [...new Map(exact.map(n => [n.id, n])).values()];
++        if (unique.length === 1)
++            return unique[0];
++        return null;
++    }
++    const types = context.getNodesByName(name.split(/::|\./).at(-1)).filter(n => TYPE_KINDS.has(n.kind) && n.language === ref.language);
++    const local = types.filter(n => n.filePath === ref.filePath);
++    return local.length === 1 ? local[0] : types.length === 1 ? types[0] : null;
++}
++function annotationNames(fn, language, context, file) {
++    const markers = nodes(fn, n => ['block', 'constructor_body', 'formal_parameters', 'parameter_list'].includes(n.type))
++        .filter(n => ['annotation', 'marker_annotation', 'attribute'].includes(n.type))
++        .map(n => field(n, 'name')?.text || children(n)[0]?.text).filter(Boolean);
++    const mappings = context.getImportMappings(file, language);
++    return markers.flatMap(name => {
++        if (name.includes('.'))
++            return [name.replace(/Attribute$/, '')];
++        const imported = mappings.filter(m => m.localName === name).map(m => m.source);
++        if (language === 'java') {
++            if (imported.length)
++                return imported;
++            const fm = model(file, language, context);
++            return nodes(fm?.tree.rootNode).filter(n => n.type === 'import_declaration' && children(n).some(c => c.type === 'asterisk'))
++                .map(n => children(n).find(c => c.type === 'scoped_identifier')?.text + '.' + name);
++        }
++        // C# namespace evidence is read from the using AST rather than text matching.
++        const fm = model(file, language, context);
++        const usings = nodes(fm?.tree.rootNode).filter(n => n.type === 'using_directive' && !n.text.includes('='))
++            .map(n => children(n).at(-1)?.text).filter(Boolean);
++        return usings.map(prefix => prefix + '.' + name.replace(/Attribute$/, ''));
++    });
++}
++function hookPhase(fn, owner, context, file, methodName) {
++    if (fn.type === 'constructor_declaration')
++        return 0;
++    const name = field(fn, 'name')?.text || methodName;
++    if (owner.language === 'cpp') {
++        const family = typeFamily(owner, context);
++        const fixture = family.some(part => {
++            const bases = children(part.declaration).find(n => n.type === 'base_class_clause');
++            return nodes(bases).some(n => ['qualified_identifier', 'template_type'].includes(n.type)
++                && /^(?:::)?testing::(?:Test|TestWithParam)(?:<.*>)?$/.test(n.text.replace(/\s/g, '')));
++        });
++        if (name === owner.name && fn.type === 'function_definition')
++            return 0;
++        return name === 'SetUp' && fixture ? 2 : null;
++    }
++    const markers = annotationNames(fn, owner.language, context, file);
++    if (markers.some(n => ['org.junit.BeforeClass', 'org.junit.jupiter.api.BeforeAll', 'NUnit.Framework.OneTimeSetUp'].includes(n)))
++        return 1;
++    if (markers.some(n => ['org.junit.Before', 'org.junit.jupiter.api.BeforeEach', 'NUnit.Framework.SetUp',
++        'Microsoft.VisualStudio.TestTools.UnitTesting.TestInitialize'].includes(n)))
++        return 2;
++    return null;
++}
++function fieldKey(left, fields, locals) {
++    if (!left)
++        return null;
++    if (['identifier', 'field_identifier'].includes(left.type))
++        return !locals.has(left.text) && fields.has(left.text) ? left.text : null;
++    if (['field_access', 'member_access_expression', 'field_expression'].includes(left.type)) {
++        const object = field(left, 'object') || field(left, 'expression') || field(left, 'argument');
++        const member = field(left, 'field') || field(left, 'name');
++        if (object?.text === 'this' && member)
++            return member.text;
++    }
++    return null;
++}
++function assignmentValue(right, ref, context) {
++    if (!right)
++        return null;
++    if (['object_creation_expression', 'new_expression'].includes(right.type))
++        return resolveType(field(right, 'type')?.text, ref, context)?.id || null;
++    // An explicit cast/as expression carries a type, but arbitrary function returns do not.
++    if (['cast_expression', 'as_expression'].includes(right.type))
++        return resolveType(field(right, 'type')?.text, ref, context)?.id || null;
++    return null;
++}
++function run(block, env, fields, locals, ref, context, stop) {
++    for (const n of children(block)) {
++        if (stop && (n.startPosition.row + 1 > stop.line || n.startPosition.row + 1 === stop.line && n.startPosition.column >= stop.column))
++            break;
++        if (CALLABLES.has(n.type) || ['class_declaration', 'lambda_expression'].includes(n.type))
++            continue;
++        if (n.type === 'if_statement') {
++            const a = new Map(env), b = new Map(env);
++            run(field(n, 'consequence'), a, fields, new Set(locals), ref, context, stop);
++            run(field(n, 'alternative'), b, fields, new Set(locals), ref, context, stop);
++            for (const k of new Set([...a.keys(), ...b.keys()]))
++                env.set(k, a.get(k) === b.get(k) ? a.get(k) : null);
++            continue;
++        }
++        if (['assignment_expression', 'assignment'].includes(n.type)) {
++            const key = fieldKey(field(n, 'left'), fields, locals);
++            if (key)
++                env.set(key, assignmentValue(field(n, 'right'), ref, context));
++            continue;
++        }
++        if (n.type === 'variable_declarator') {
++            const name = field(n, 'name');
++            if (name)
++                locals.add(name.text);
++        }
++        if (['for_statement', 'while_statement', 'try_statement', 'switch_statement'].includes(n.type)) {
++            const branch = new Map(env);
++            run(field(n, 'body') || n, branch, fields, new Set(locals), ref, context, stop);
++            for (const [k, v] of branch)
++                if (env.get(k) !== v)
++                    env.set(k, null);
++            continue;
++        }
++        run(n, env, fields, locals, ref, context, stop);
++    }
++}
++function typeFamily(owner, context, seen = new Set()) {
++    if (seen.has(owner.id))
++        return [];
++    seen.add(owner.id);
++    const fm = model(owner.filePath, owner.language, context);
++    const declaration = fm && find(fm.tree.rootNode, n => ['class_declaration', 'class_specifier', 'struct_specifier'].includes(n.type)
++        && field(n, 'name')?.text === owner.name && n.startPosition.row + 1 === owner.startLine);
++    if (!declaration)
++        return [];
++    const superclass = field(declaration, 'superclass') || children(declaration).find(n => ['base_list', 'base_class_clause'].includes(n.type));
++    const typeNames = nodes(superclass).filter(n => ['type_identifier', 'identifier', 'generic_name'].includes(n.type)).map(n => n.text);
++    const parents = [...new Map(typeNames.map(name => resolveType(name, { language: owner.language, filePath: owner.filePath,
++            fromNodeId: owner.id, referenceKind: 'references', line: owner.startLine, column: owner.startColumn }, context))
++            .filter(Boolean).map(n => [n.id, n])).values()];
++    const inherited = parents.length === 1 ? typeFamily(parents[0], context, seen) : [];
++    return [...inherited, { owner, declaration, model: fm }];
++}
++exports.resolveLifecycleFieldCall = function (ref, context) {
++    if (!['java', 'csharp', 'cpp'].includes(ref.language) || ref.referenceKind !== 'calls')
++        return null;
++    const caller = context.getNodeById(ref.fromNodeId);
++    if (!caller)
++        return null;
++    const owner = ownerOf(caller, context);
++    if (!owner)
++        return null;
++    const current = model(caller.filePath, caller.language, context);
++    if (!current)
++        return null;
++    const call = find(current.tree.rootNode, n => ['method_invocation', 'invocation_expression', 'call_expression'].includes(n.type)
++        && n.startPosition.row + 1 === ref.line && n.startPosition.column === ref.column);
++    if (!call)
++        return null;
++    const fn = field(call, 'function') || call;
++    const receiver = field(call, 'object') || field(fn, 'expression') || field(fn, 'argument');
++    const member = field(call, 'name') || field(fn, 'name') || field(fn, 'field');
++    if (!receiver || !member)
++        return null;
++    const family = typeFamily(owner, context);
++    if (!family.length)
++        return null;
++    const fields = new Set();
++    const declarations = [];
++    for (const part of family) {
++        const fieldNodes = nodes(field(part.declaration, 'body'), n => CALLABLES.has(n.type) || ['class_declaration', 'class_specifier'].includes(n.type))
++            .filter(n => ['field_declaration', 'variable_declarator', 'field_identifier'].includes(n.type));
++        for (const n of fieldNodes) {
++            const name = field(n, 'name')?.text || (n.type === 'field_identifier' ? n.text : null);
++            if (name)
++                fields.add(name);
++        }
++        declarations.push(...fieldNodes.filter(n => n.type === 'variable_declarator').map(n => ({ n, part })));
++    }
++    let env = new Map();
++    for (const { n, part } of declarations) {
++        const name = field(n, 'name')?.text;
++        if (name) {
++            const initializer = field(n, 'value') || children(n).find(c => ['object_creation_expression', 'new_expression'].includes(c.type));
++            let declaration = n.parent;
++            while (declaration && !field(declaration, 'type') && declaration.id !== part.declaration.id)
++                declaration = declaration.parent;
++            const at = { ...ref, filePath: part.owner.filePath };
++            const declared = resolveType(field(declaration, 'type')?.text, at, context);
++            env.set(name, initializer ? assignmentValue(initializer, at, context) : declared?.id || null);
++        }
++    }
++    const key = receiver.type === 'identifier' ? receiver.text : fieldKey(receiver, fields, new Set());
++    if (!key || !fields.has(key))
++        return null;
++    const hooks = [];
++    for (const part of family) {
++        const members = context.getNodesInFile(part.owner.filePath).filter(n => n.kind === 'method' && n.qualifiedName.startsWith(part.owner.qualifiedName + '::'));
++        if (owner.language === 'cpp')
++            for (const name of [part.owner.name, 'SetUp']) {
++                for (const node of context.getNodesByQualifiedName(part.owner.qualifiedName + '::' + name)) {
++                    if (!members.some(member => member.id === node.id))
++                        members.push(node);
++                }
++            }
++        for (const node of members) {
++            const methodModel = model(node.filePath, node.language, context);
++            const ast = methodModel && find(methodModel.tree.rootNode, n => CALLABLES.has(n.type) && n.startPosition.row + 1 === node.startLine
++                && (field(n, 'name')?.text === node.name || n.type === 'function_definition'));
++            if (ast)
++                hooks.push({ node, ast, owner: part.owner });
++        }
++    }
++    const selected = hooks.map(e => ({ ...e, phase: hookPhase(e.ast, e.owner, context, e.node.filePath, e.node.name) }))
++        .filter(e => e.phase !== null && e.node.id !== caller.id);
++    // Framework hooks execute base before derived; same-class ordering is unknown.
++    for (const phase of ref.language === 'java' ? [1, 0, 2] : [0, 1, 2]) {
++        for (const part of family) {
++            const group = selected.filter(e => e.phase === phase && e.owner.id === part.owner.id);
++            if (group.length > 1) {
++                for (const field of fields)
++                    env.set(field, null);
++                continue;
++            }
++            for (const hook of group)
++                run(field(hook.ast, 'body'), env, fields, new Set(), { ...ref, filePath: hook.node.filePath }, context);
++        }
++    }
++    const body = find(current.tree.rootNode, n => CALLABLES.has(n.type) && n.startPosition.row + 1 === caller.startLine);
++    const locals = new Set(nodes(field(body, 'parameters')).filter(n => ['identifier', 'formal_parameter', 'parameter'].includes(n.type))
++        .map(n => field(n, 'name')?.text || n.text));
++    run(field(body, 'body'), env, fields, locals, ref, context, { line: ref.line, column: ref.column });
++    if (receiver.type === 'identifier' && locals.has(key))
++        return null;
++    if (!env.has(key))
++        return null;
++    const type = context.getNodeById(env.get(key));
++    if (!type)
++        return { handled: true, target: null };
++    const targets = context.getNodesByQualifiedName(type.qualifiedName + '::' + member.text)
++        .filter(n => n.language === ref.language && n.kind === 'method');
++    return { handled: true, target: targets.length === 1 ? targets[0] : null };
++};
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/overload-selection.d.ts b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/overload-selection.d.ts
 new file mode 100644
 --- /dev/null
@@ -1022,7 +1358,7 @@ diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolutio
 new file mode 100644
 --- /dev/null
 +++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-dynamic-module.d.ts
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,20 @@
 +export function pythonDecoratorTarget(ref: any, context: any): any;
 +export function environmentAt(ref: any, context: any): {
 +    model: any;
@@ -1041,11 +1377,13 @@ new file mode 100644
 +export function fileModel(file: any, context: any): any;
 +export function methodOnType(id: any, name: any, context: any, seen?: Set<any>): any;
 +export function missingAttributeMethod(id: any, attribute: any, context: any): any;
++export function propertyGetter(id: any, attribute: any, context: any, seen?: Set<any>): any;
++export function initializedFields(instance: any, state: any, caller: any): Map<any, any>;
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-dynamic-module.js b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-dynamic-module.js
 new file mode 100644
 --- /dev/null
 +++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-dynamic-module.js
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,916 @@
 +"use strict";
 +// SDK tree-sitter syntax and import mappings; abstract values only, no execution.
 +exports.pythonDynamicModule = pythonDynamicModule;
@@ -1183,7 +1521,7 @@ new file mode 100644
 +            };
 +        if ((loader?.kind === "function" || loader?.kind === "projectFunction") &&
 +            args.length === 0)
-+            return invoke(loader, state, null);
++            return invoke(loader, state, loader.receiver || null);
 +        if (loader?.kind === "instance") {
 +            const method = methodOnType(loader.name, "__call__", state.context);
 +            return method
@@ -1212,9 +1550,18 @@ new file mode 100644
 +            return nodeValue(hit);
 +        }
 +        if (object?.kind === "instance") {
++            const getter = propertyGetter(object.name, attr, state.context);
++            if (getter)
++                return invoke(value("projectFunction", getter.id, getter.filePath), state, object);
 +            const fieldKey = "@field:" + (object.allocation || object.name) + ":" + attr;
 +            if (env.has(fieldKey))
 +                return env.get(fieldKey);
++            const initialized = initializedFields(object, state);
++            if (initialized.has(fieldKey))
++                return initialized.get(fieldKey);
++            const method = methodOnType(object.name, attr, state.context);
++            if (method)
++                return { ...value("projectFunction", method.id, method.filePath), receiver: object };
 +            const missing = missingAttributeMethod(object.name, attr, state.context);
 +            if (missing)
 +                return invoke(value("projectFunction", missing.id, missing.filePath), state, object);
@@ -1417,16 +1764,21 @@ new file mode 100644
 +            env.set(mapping.localName, value("imported", mapping.localName, state.file));
 +    }
 +}
-+function invalidateTargets(n, env) {
++function invalidateTargets(n, env, state) {
 +    if (!n)
 +        return;
 +    if (n.type === "identifier")
 +        env.set(n.text, UNKNOWN);
++    else if (n.type === "attribute" && state) {
++        const object = expr(field(n, "object"), env, state);
++        if (object?.kind === "instance")
++            env.set("@field:" + (object.allocation || object.name) + ":" + field(n, "attribute")?.text, UNKNOWN);
++    }
 +    else if (n.type === "subscript")
 +        env.delete("@slot:" + n.text.replace(/\s+/g, ""));
 +    else if (["pattern_list", "tuple_pattern", "list_pattern", "tuple", "list"].includes(n.type))
 +        for (const child of children(n))
-+            invalidateTargets(child, env);
++            invalidateTargets(child, env, state);
 +}
 +function statement(n, env, state, stop) {
 +    if (!n)
@@ -1473,11 +1825,35 @@ new file mode 100644
 +                            field(left, "attribute")?.text, evaluated);
 +                }
 +                else
-+                    invalidateTargets(left, env);
++                    invalidateTargets(left, env, state);
 +            }
 +            else if (child.type === "augmented_assignment" ||
 +                child.type === "named_expression")
-+                invalidateTargets(field(child, "left") || field(child, "name"), env);
++                invalidateTargets(field(child, "left") || field(child, "name"), env, state);
++            else if (child.type === "call") {
++                const target = field(child, "function"), receiver = field(target, "object");
++                const name = field(target, "attribute")?.text;
++                if (target?.type === "attribute" && receiver?.type === "call" && field(receiver, "function")?.text === "super"
++                    && ["__init__", "setUp", "asyncSetUp", "setup_method"].includes(name) && state.self && state.currentOwner) {
++                    const owner = state.context.getNodeById(state.currentOwner);
++                    const parents = owner ? classBases(owner, state.context) : [];
++                    const method = parents.length === 1 ? methodOnType(parents[0].id, name, state.context) : null;
++                    const token = "super:" + method?.id;
++                    if (method && !state.seen.has(token)) {
++                        const fm = fileModel(method.filePath, state.context), fn = findCallable(fm, method);
++                        const seen = new Set(state.seen);
++                        seen.add(token);
++                        const next = { ...state, seen, depth: state.depth + 1, file: method.filePath,
++                            currentOwner: parents[0].id, initialFields: new Map([...env].filter(([key]) => key.startsWith("@field:"))) };
++                        if (fn && next.depth < 12) {
++                            const result = runFunction(fn, globalEnvironment(fm, next), next, null);
++                            for (const [key, value] of result.env)
++                                if (key.startsWith("@field:"))
++                                    env.set(key, value);
++                        }
++                    }
++                }
++            }
 +            else if (child.type === "yield")
 +                return {
 +                    returned: expr(children(child)[0], env, state),
@@ -1488,7 +1864,7 @@ new file mode 100644
 +    }
 +    if (n.type === "delete_statement") {
 +        for (const child of children(n))
-+            invalidateTargets(child, env);
++            invalidateTargets(child, env, state);
 +        return {};
 +    }
 +    if (n.type === "return_statement")
@@ -1563,7 +1939,7 @@ new file mode 100644
 +    ].includes(n.type)) {
 +        // Zero or multiple iterations/exceptional entry: only unchanged bindings survive.
 +        const branch = new Map(env);
-+        invalidateTargets(field(n, "left") || field(n, "target"), branch);
++        invalidateTargets(field(n, "left") || field(n, "target"), branch, state);
 +        const result = runBlock(field(n, "body"), branch, state, stop);
 +        if (result.stopped) {
 +            env.clear();
@@ -1579,7 +1955,7 @@ new file mode 100644
 +    }
 +    if (n.type === "global_statement" || n.type === "nonlocal_statement") {
 +        for (const child of children(n))
-+            invalidateTargets(child, env);
++            invalidateTargets(child, env, state);
 +        return {};
 +    }
 +    // Unknown statements cannot produce a module binding.
@@ -1609,12 +1985,15 @@ new file mode 100644
 +}
 +function runFunction(fn, global, state, stop, fixtureResolver) {
 +    const env = new Map(global);
++    if (state.initialFields)
++        for (const entry of state.initialFields)
++            env.set(...entry);
 +    for (const parameter of children(field(fn, "parameters"))) {
 +        const name = parameter.type === "identifier"
 +            ? parameter.text
 +            : field(parameter, "name")?.text;
 +        if (name)
-+            env.set(name, name === "self" && state.self
++            env.set(name, ["self", "cls"].includes(name) && state.self
 +                ? state.self
 +                : fixtureResolver?.(name) || UNKNOWN);
 +    }
@@ -1803,6 +2182,8 @@ new file mode 100644
 +            n.qualifiedName === ownerName);
 +        if (owners.length === 1)
 +            state.self = value("instance", owners[0].id, owners[0].filePath);
++        if (state.self)
++            state.initialFields = initializedFields(state.self, state, caller);
 +        env = runFunction(fn, env, state, { line: ref.line, column: ref.column }, (name) => {
 +            if (!caller.name.startsWith("test"))
 +                return UNKNOWN;
@@ -1830,11 +2211,100 @@ new file mode 100644
 +    METHODS.delete(context);
 +    MISSING.delete(context);
 +};
++// Reuse the same binding environment across confirmed initialization hooks.
++// Query-local recursion guards keep constructors/getters from re-entering themselves.
++function initializedFields(instance, state, caller) {
++    const token = "fields:" + (instance.allocation || instance.name);
++    if (state.seen.has(token) || state.depth >= 12)
++        return new Map();
++    const seen = new Set(state.seen);
++    seen.add(token);
++    let fields = new Map();
++    const type = state.context.getNodeById(instance.name);
++    if (!type)
++        return fields;
++    const unittest = caller?.name.startsWith("test") && isUnittestClass(type, state.context);
++    const hooks = unittest ? ["setUpClass", "__init__", "setUp", "asyncSetUp"] : ["__init__"];
++    if (caller?.name.startsWith("test") && /(?:^|\/)(?:test_[^/]*|[^/]*_test)\.py$/.test(caller.filePath))
++        hooks.push("setup_class", "setup_method");
++    for (const name of hooks) {
++        const method = methodOnType(type.id, name, state.context);
++        if (!method || method.id === caller?.id)
++            continue;
++        // pytest setup_method belongs to Test* classes; unittest requires TestCase evidence.
++        if (["setup_method", "setup_class"].includes(name) && !type.name.startsWith("Test"))
++            continue;
++        if (["setUp", "asyncSetUp"].includes(name) && !isUnittestClass(type, state.context))
++            continue;
++        const fm = fileModel(method.filePath, state.context), fn = findCallable(fm, method);
++        if (!fn)
++            continue;
++        const next = { ...state, seen, depth: state.depth + 1, file: method.filePath, self: instance, initialFields: fields,
++            currentOwner: state.context.getNodesByQualifiedName(method.qualifiedName.split("::").slice(0, -1).join("::"))
++                .find(n => n.kind === "class" && n.filePath === method.filePath)?.id };
++        const result = runFunction(fn, globalEnvironment(fm, next), next, null);
++        fields = new Map([...result.env].filter(([key]) => key.startsWith("@field:")));
++    }
++    return fields;
++}
++function isUnittestClass(type, context, seen = new Set()) {
++    if (seen.has(type.id))
++        return false;
++    seen.add(type.id);
++    const fm = fileModel(type.filePath, context);
++    if (!fm)
++        return false;
++    const declaration = [...walkSyntax(fm.tree.rootNode)].find(n => n.type === "class_definition"
++        && field(n, "name")?.text === type.name && n.startPosition.row + 1 === type.startLine);
++    const mappings = context.getImportMappings(type.filePath, "python");
++    const direct = children(field(declaration, "superclasses")).some(base => mappings.some(m => (m.isNamespace && m.source === "unittest" && [m.localName + ".TestCase", m.localName + ".IsolatedAsyncioTestCase"].includes(base.text))
++        || (m.source === "unittest" && ["TestCase", "IsolatedAsyncioTestCase"].includes(m.exportedName) && base.text === m.localName)));
++    return direct || classBases(type, context).some(base => isUnittestClass(base, context, seen));
++}
++function* walkSyntax(node) {
++    if (!node)
++        return;
++    yield node;
++    for (const child of children(node))
++        yield* walkSyntax(child);
++}
++function propertyGetter(id, attribute, context, seen = new Set()) {
++    if (seen.has(id))
++        return null;
++    seen.add(id);
++    const type = context.getNodeById(id);
++    if (!type || methodOnType(id, "__getattribute__", context))
++        return null;
++    const candidates = context.getNodesByName(attribute).filter(n => n.filePath === type.filePath
++        && n.qualifiedName === type.qualifiedName + "::" + attribute && ["method", "function"].includes(n.kind));
++    const own = candidates.filter(node => {
++        const fn = findCallable(fileModel(node.filePath, context), node);
++        const fm = fileModel(node.filePath, context);
++        const globals = globalEnvironment(fm, { file: node.filePath, context, depth: 0, seen: new Set() });
++        if (globals.has("property"))
++            return false;
++        return fn?.parent?.type === "decorated_definition" && children(fn.parent).some(n => n.type === "decorator" && n.namedChildren[0]?.type === "identifier" && n.namedChildren[0].text === "property");
++    });
++    if (own.length === 1)
++        return own[0];
++    if (candidates.length)
++        return null;
++    const fm = fileModel(type.filePath, context);
++    const declaration = fm && [...walkSyntax(fm.tree.rootNode)].find(n => n.type === "class_definition"
++        && field(n, "name")?.text === type.name && n.startPosition.row + 1 === type.startLine);
++    if (children(field(declaration, "body")).some(statement => statement.type === "expression_statement"
++        && children(statement).some(n => n.type === "assignment" && field(n, "left")?.text === attribute)))
++        return null;
++    const bases = classBases(type, context);
++    return bases.length === 1 ? propertyGetter(bases[0].id, attribute, context, seen) : null;
++}
++exports.propertyGetter = propertyGetter;
++exports.initializedFields = initializedFields;
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.d.ts b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.d.ts
 new file mode 100644
 --- /dev/null
 +++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.d.ts
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,23 @@
 +export function resolvePythonProtocol(ref: any, context: any): {
 +    original: any;
 +    targetNodeId: any;
@@ -1854,11 +2324,15 @@ new file mode 100644
 +        semanticDependency: boolean;
 +    };
 +} | null;
++export function resolvePythonFieldCall(ref: any, context: any): {
++    handled: boolean;
++    target: any;
++} | null;
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.js b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.js
 new file mode 100644
 --- /dev/null
 +++ b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/python-protocol.js
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,133 @@
 +"use strict";
 +const flow = require("./python-dynamic-module");
 +const field = (n, k) => n?.childForFieldName(k);
@@ -1886,7 +2360,10 @@ new file mode 100644
 +    let target;
 +    if (tag === "attribute") {
 +        const n = at(state.model.tree.rootNode, ref, "attribute", endIndex), v = flow.expr(field(n, "object"), state.env, state.state);
-+        if (v?.kind === "instance" &&
++        if (v?.kind === "instance")
++            target = flow.propertyGetter(v.name, field(n, "attribute")?.text, context);
++        if (!target &&
++            v?.kind === "instance" &&
 +            !state.env.has("@field:" +
 +                (v.allocation || v.name) +
 +                ":" +
@@ -1967,6 +2444,27 @@ new file mode 100644
 +        resolvedBy: "python-binding",
 +        metadata: { semanticDependency: true },
 +    };
++};
++exports.resolvePythonFieldCall = function (ref, context) {
++    if (ref.referenceKind !== "calls" || ref.referenceName.startsWith("@python:"))
++        return null;
++    const state = flow.environmentAt(ref, context);
++    if (!state)
++        return null;
++    const call = at(state.model.tree.rootNode, ref, "call");
++    const fn = field(call, "function");
++    if (fn?.type !== "attribute")
++        return null;
++    const receiver = flow.expr(field(fn, "object"), state.env, state.state);
++    if (receiver?.kind !== "instance") {
++        const expression = field(fn, "object");
++        const root = expression?.type === "attribute" ? flow.expr(field(expression, "object"), state.env, state.state) : null;
++        return root?.kind === "instance" ? { handled: true, target: null } : null;
++    }
++    const value = flow.expr(fn, state.env, state.state);
++    const target = value?.kind === "projectFunction" ? context.getNodeById(value.name)
++        : value?.kind === "instance" ? flow.methodOnType(value.name, "__call__", context) : null;
++    return { handled: true, target };
 +};
 diff --git a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/resolver-worker.js b/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/resolver-worker.js
 --- a/node_modules/@colbymchenry/codegraph-win32-arm64/lib/dist/resolution/resolver-worker.js

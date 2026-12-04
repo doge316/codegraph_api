@@ -3,7 +3,7 @@ import { getTypeContext } from './type-context.js';
 import path from 'node:path';
 import codegraph from '@colbymchenry/codegraph';
 import { normalizeLanguages, collectLanguageFiles } from './language-scope.js';
-import { getCallees, getContent, getAllFunctions, getLocation, getDependencies } from './graph-queries.js';
+import { getCallees, getContent, getAllFunctions, getLocation, getDependencies, getFileImports, getFileSymbols } from './graph-queries.js';
 import { NodeCache } from './node-cache.js';
 import { DependencyCache } from './dependency-cache.js';
 
@@ -143,7 +143,7 @@ export class CodeGraphRepository {
     }
 
     async getAllFunctions() {
-        return this.withGraph((cg) => getAllFunctions(cg), true);
+        return this.withGraph((cg) => getAllFunctions(cg, this.projectRoot), true);
     }
 
     async getLocation(key) {
@@ -183,5 +183,13 @@ export class CodeGraphRepository {
             error.code = 'INVALID_SELECTOR';
             throw error;
         }, true);
+    }
+
+    async getFileImports(filePath) {
+        return this.withGraph(async (cg) => getFileImports(cg, this.projectRoot, filePath), true);
+    }
+
+    async getFileSymbols(filePath) {
+        return this.withGraph(async (cg) => getFileSymbols(cg, this.projectRoot, filePath), true);
     }
 }

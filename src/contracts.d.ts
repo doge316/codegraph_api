@@ -15,9 +15,10 @@ export interface NodeKey {
 }
 
 export interface TestIdentity {
-    framework: 'googletest';
-    macro: string;
-    suite: string;
+    framework: 'googletest' | 'pytest' | 'unittest' | 'junit' | 'xunit' | 'nunit' | 'mstest' | 'rust';
+    role: 'case' | 'fixture' | 'hook';
+    macro?: string;
+    suite: string | null;
     name: string;
     displayName: string;
 }
@@ -39,7 +40,9 @@ export interface CallResult {
     decorators: NodeKey[];
     /** Types directly instantiated by entry, deduplicated; no recursive expansion. */
     instantiates: NodeKey[];
-    /** Direct calls, decorates and instantiates edges, including self-recursive calls. */
+    /** Directly referenced non-function symbols, excluding entry. */
+    references: NodeKey[];
+    /** Direct calls, decorates, instantiates and references edges, including self-recursive calls. */
     edges: Edge[];
 }
 
@@ -59,6 +62,19 @@ export interface ContentResult {
     filePath: string;
     /** C++ types and C# partial types join indexed declarations/implementations; node/filePath still identify the input. */
     source: string;
+    /** Present for symbol content, absent for a whole-file selector. */
+    spans?: SourceSpan[];
+}
+
+export interface SourceSpan {
+    filePath: string;
+    startLine: number;
+    endLine: number;
+}
+
+export interface ContainerEntry extends NodeKey {
+    kind: string;
+    endLine?: number;
 }
 
 export interface LocationResult {
@@ -66,6 +82,53 @@ export interface LocationResult {
     filePath: string;
     /** Nearest enclosing class, struct, or interface recorded by the SDK; null if none is found. */
     container: NodeKey | null;
+    /** All enclosing types/namespaces, ordered from inner to outer. */
+    containers: ContainerEntry[];
+    /** GoogleTest fixture found through indexed scope and import relationships. */
+    fixture?: NodeKey;
+}
+
+export interface ImportBinding {
+    importedName: string;
+    localName: string;
+    isWildcard: boolean;
+}
+
+export interface ImportEntry {
+    startLine: number;
+    endLine: number;
+    source: string;
+    moduleSpecifier: string;
+    bindings: ImportBinding[];
+    resolution: { kind: 'project'; targetFilePath: string }
+        | { kind: 'external' | 'unresolved'; targetFilePath?: never };
+}
+
+export interface FileImportsResult {
+    filePath: string;
+    imports: ImportEntry[];
+}
+
+export interface FileSymbolEntry {
+    key: NodeKey;
+    kind: string;
+    qualifiedName: string;
+    startLine: number;
+    endLine: number;
+    container: NodeKey | null;
+}
+
+export interface TopLevelBlock {
+    startLine: number;
+    endLine: number;
+    kind: string;
+    definedNames: string[];
+}
+
+export interface FileSymbolsResult {
+    filePath: string;
+    symbols: FileSymbolEntry[];
+    topLevelBlocks: TopLevelBlock[];
 }
 
 export interface DependencyResult<TEntry, TDependency> {
@@ -87,6 +150,10 @@ export declare class CodeGraphRepository {
     getContent(input: NodeKey | FileSelector): Promise<ContentResult>;
     /** Returns keys for both functions and methods. */
     getAllFunctions(): Promise<FunctionEntry[]>;
+    /** Structured imports from the existing SDK parser and import resolver. */
+    getFileImports(filePath: string): Promise<FileImportsResult>;
+    /** Indexed file symbols plus local syntax ranges and top-level statements. */
+    getFileSymbols(filePath: string): Promise<FileSymbolsResult>;
     getTypeContext(key: NodeKey): Promise<TypeContextResult>;
     /** Find the file and nearest enclosing type of exactly one function or method. */
     getLocation(key: NodeKey): Promise<LocationResult>;

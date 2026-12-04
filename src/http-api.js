@@ -15,6 +15,7 @@ const nodeKey = t.Object({
 });
 const rootBody = t.Object({ projectRoot });
 const keyBody = t.Object({ projectRoot, key: nodeKey });
+const fileBody = t.Object({ projectRoot, filePath: t.String({ minLength: 1, description: '仓库内文件的相对路径', examples: ['src/worker.py'] }) });
 const fileSelector = t.Object({ kind: t.Literal('file'), filePath: t.String({ minLength: 1, description: '仓库内文件的相对路径', examples: ['src/worker.py'] }) });
 
 function errorResponse(code, error) {
@@ -35,6 +36,8 @@ function errorResponse(code, error) {
         status = 404;
     } else if (errorCode === 'AMBIGUOUS_NODE') {
         status = 409;
+    } else if (errorCode === 'SDK_CAPABILITY_REQUIRED') {
+        status = 501;
     } else if (error.message?.startsWith('CodeGraph already initialized in ')) {
         status = 409;
         errorCode = 'ALREADY_INITIALIZED';
@@ -87,11 +90,11 @@ export function createHttpApi() {
         .post('/getAllFunctions', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getAllFunctions();
-        }, { body: rootBody, detail: routeDocumentation('getAllFunctions', '获取所有函数和方法', '返回 function 和 method 的 key 数组（冲突符号包含 symbolId），按内部节点的文件路径、起始行号和 ID 排序。GoogleTest 项附 testIdentity（suite/name/displayName），不需读取宏源码。返回值可直接用于后续查询。', resultSchema.getAllFunctions) })
+        }, { body: rootBody, detail: routeDocumentation('getAllFunctions', '获取所有函数和方法', '返回 function 和 method 的 key 数组（冲突符号包含 symbolId），按内部节点的文件路径、起始行号和 ID 排序。复用 SDK 语法树、导入及继承证据附 testIdentity（framework/role/suite/name/displayName），GoogleTest 另含 macro。覆盖 pytest/unittest、JUnit、xUnit/NUnit/MSTest 和 Rust 测试属性；返回 key 可直接用于后续查询。', resultSchema.getAllFunctions) })
         .post('/getCallees', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getCallees(body.key);
-        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用关系', 'key 必须唯一匹配函数或方法。从预构建依赖图读取调用关系，返回入口 key、去重后的直接被调用函数 key 、decorators 中应用于入口的装饰器目标 key（函数或类型）、instantiates 中直接实例化的类型 key 及原生 calls/decorates/instantiates 边；边保留自递归调用，不递归展开被调用函数的装饰器。', resultSchema.getCallees) })
+        }, { body: keyBody, detail: routeDocumentation('getCallees', '查询直接调用与引用关系', 'key 必须唯一匹配函数或方法。从预构建依赖图读取调用关系，返回入口 key、去重后的直接被调用函数 key、references 中直接引用的常量/变量/枚举/类型别名 key、decorators 中应用于入口的装饰器目标 key、instantiates 中直接实例化的类型 key 及原生 calls/decorates/instantiates/references 边；边保留自递归调用，不递归展开被调用函数的装饰器。', resultSchema.getCallees) })
         .post('/getContent', async ({ body }) => {
             const repository = await manager.getRepository(body.projectRoot);
             return repository.getContent(body.input);
@@ -110,5 +113,13 @@ export function createHttpApi() {
             projectRoot,
             level: t.Union([t.Literal('class'), t.Literal('file')], { description: '依赖聚合层级' }),
             input: t.Union([nodeKey, fileSelector])
-        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '从预构建依赖图查询直接依赖并按目标去重。class 仅按 SDK 包含关系聚合，支持 calls、extends、implements、instantiates、references、decorates；file 还包含 imports。Python 基类绑定定义也加入 dependencies，并以可选 bindings 标明原始引用；不冒充真实类型继承。class 目标和文件目标分别返回符号 key 与文件选择器。', resultSchema.getDependencies) });
+        }), detail: routeDocumentation('getDependencies', '查询 class 或 file 依赖', '从预构建依赖图查询直接依赖并按目标去重。class 仅按 SDK 包含关系聚合，支持 calls、extends、implements、instantiates、references、decorates；file 还包含 imports。Python 基类绑定定义也加入 dependencies，并以可选 bindings 标明原始引用；不冒充真实类型继承。class 目标和文件目标分别返回符号 key 与文件选择器。', resultSchema.getDependencies) })
+        .post('/getFileImports', async ({ body }) => {
+            const repository = await manager.getRepository(body.projectRoot);
+            return repository.getFileImports(body.filePath);
+        }, { body: fileBody, detail: routeDocumentation('getFileImports', '查询文件的结构化导入', '按需使用 SDK 解析目标文件，返回导入的完整坐标、原文、模块路径、别名/通配绑定和来源分类；项目内目标复用 SDK 导入解析及已有边，没有解析证据时返回 unresolved。', resultSchema.getFileImports) })
+        .post('/getFileSymbols', async ({ body }) => {
+            const repository = await manager.getRepository(body.projectRoot);
+            return repository.getFileSymbols(body.filePath);
+        }, { body: fileBody, detail: routeDocumentation('getFileSymbols', '查询文件内全部符号', '符号列表复用 SDK 索引，包含 trait 等种类、symbolId 消歧及外层 container。复用 SDK 语法树补全声明头范围，并返回顶层初始化语句块及 definedNames；不进行独立全库源码扫描。', resultSchema.getFileSymbols) });
 }
